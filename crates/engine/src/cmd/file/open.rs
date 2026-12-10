@@ -120,27 +120,39 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return open_data(s, &d, p, variables.as_ref());
     }
     let path = req_string("file.open", p, "path")?;
+    let background = boolean(p, "background").unwrap_or(false) && !s.docs.is_empty();
     crate::file_access::allow(&path, crate::file_access::Access::Read)?;
-    // Already open (also through a path alias): switch to it, and say when the file changed on
-    // disk since this tab read or saved it (`stale`), or read it again (`reload`).
+    // Already open (also through a path alias): switch to it (unless opening in the background),
+    // and say when the file changed on disk since this tab read or saved it (`stale`), or read it
+    // again (`reload`).
     if let Some(i) = s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path))) {
-        s.active = i;
-        remember(s, &path);
-        let stale = s.ds()?.on_disk.as_ref().is_some_and(|read| crate::library::stat(&path).ok().as_ref() != Some(read));
-        if !boolean(p, "reload").unwrap_or(false) {
-            return Ok(if stale { json!({"index": i, "stale": true}) } else { json!({"index": i}) });
+        let uid = s.docs[i].uid;
+        if !background {
+            s.active = i;
         }
-        if s.ds()?.is_dirty() {
+        remember(s, &path);
+        let stale = s.docs.get(i).and_then(|d| d.on_disk.as_ref()).is_some_and(|read| crate::library::stat(&path).ok().as_ref() != Some(read));
+        if !boolean(p, "reload").unwrap_or(false) {
+            return Ok(if stale { json!({"index": i, "id": uid, "stale": true}) } else { json!({"index": i, "id": uid}) });
+        }
+        if s.docs.get(i).is_some_and(DocState::is_dirty) {
             return Err(EngineError::Disabled(
                 "file.open".into(),
                 "the open copy has unsaved changes: save them, or Revert to saved to drop them".into(),
             ));
         }
-        if s.live().doc_uid.is_some() {
+        if s.live.doc(uid).is_some() {
             return Err(EngineError::Disabled("file.open".into(), "leave the live session before reading the file again".into()));
         }
-        revert(s)?;
-        return Ok(json!({"index": i, "reloaded": true}));
+        let prev_active = s.active;
+        s.active = i;
+        let reverted = revert(s);
+        if background {
+            s.active = prev_active.min(s.docs.len().saturating_sub(1));
+        }
+        reverted?;
+        let new_uid = s.docs.get(i).map_or(uid, |d| d.uid);
+        return Ok(json!({"index": i, "id": new_uid, "reloaded": true}));
     }
     // Stamped before reading: a change made during the read makes the next save refuse.
     let on_disk = crate::library::stat(&path).ok();
@@ -162,10 +174,14 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         .with_branches(loaded.branches)
         .with_images_left_in_file(&path, images_left_out);
     ds.on_disk = on_disk.filter(|_| native);
+    let uid = ds.uid;
     s.docs.push(ds);
-    s.active = s.docs.len() - 1;
-    s.restore_view();
-    let mut out = json!({"index": s.active, "summary": summary});
+    let index = s.docs.len() - 1;
+    if !background {
+        s.active = index;
+    }
+    s.restore_view_at(index);
+    let mut out = json!({"index": index, "id": uid, "summary": summary});
     out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
     if retryable {
         out["retryWithHigherFigLimits"] = json!(true);
@@ -356,9 +372,15 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
         load_with(&bytes, &name, variables, &figcraft_format::rest::no_images, boolean(p, "higherFigLimits").unwrap_or(false))?;
     let warnings = rest || matches!(ext(&name).as_str(), "svg" | "penpot");
     let summary = import_summary(&loaded.doc);
-    s.docs.push(DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches));
-    s.active = s.docs.len() - 1;
-    let mut out = json!({"index": s.active, "summary": summary});
+    let background = boolean(p, "background").unwrap_or(false) && !s.docs.is_empty();
+    let ds = DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches);
+    let uid = ds.uid;
+    s.docs.push(ds);
+    let index = s.docs.len() - 1;
+    if !background {
+        s.active = index;
+    }
+    let mut out = json!({"index": index, "id": uid, "summary": summary});
     out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
     if retryable {
         out["retryWithHigherFigLimits"] = json!(true);

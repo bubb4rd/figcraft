@@ -139,7 +139,7 @@ impl Session {
         match &result {
             Ok(_) => {
                 let tab_before = before.as_ref().map(|b| b.3);
-                self.after_command(spec, before);
+                self.after_command(spec, params, before);
                 self.apply_view_prefs();
                 // A deleted widget or a closed file takes its timers with it.
                 crate::widgets::prune_timers(self);
@@ -275,11 +275,11 @@ impl Session {
     }
 
     /// Bookkeeping after a successful command (normalised already): push undo, bump revision.
-    fn after_command(&mut self, spec: &CommandSpec, before: Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
+    fn after_command(&mut self, spec: &CommandSpec, params: &Value, before: Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) {
         // A tape drag in a document this command took away from the screen ends there.
         self.tape_follow_document();
         // Count executed commands, including nested ones; scanning input JSON cannot account for failures.
-        if Self::command_shows_document(spec.id) {
+        if Self::command_shows_document(spec.id, params) {
             self.document_selection_revision = self.document_selection_revision.wrapping_add(1);
         }
         let Some((bdoc, bsel, bpage, uid)) = before else {

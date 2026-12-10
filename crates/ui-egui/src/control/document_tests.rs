@@ -239,3 +239,40 @@ fn refused_file_commands_keep_their_interactive_dialog_requests() {
         assert_eq!(app.session.docs.len(), 2);
     }
 }
+
+#[test]
+fn background_new_open_and_close_by_id_keep_the_front_tab() {
+    let dir = std::env::temp_dir().join(format!("figcraft-control-bg-open-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bg.figcraft").to_string_lossy().into_owned();
+    let (mut app, back) = two_files();
+    handle(&mut app, "engine.execute", json!({"command": "file.save", "params": {"path": path}, "document": back})).unwrap();
+    handle(&mut app, "engine.execute", json!({"command": "file.close", "params": {"id": back}})).unwrap();
+    assert_eq!(app.session.docs.len(), 1);
+    let front_uid = app.session.ds().unwrap().uid;
+    let rev_before = app.session.document_selection_revision();
+
+    // Background file.new leaves the front tab and selection revision alone.
+    let created = handle(&mut app, "engine.execute", json!({"command": "file.new", "params": {"name": "BgNew", "background": true}})).unwrap();
+    let bg_new_id = created["id"].as_u64().unwrap();
+    assert_eq!(app.session.ds().unwrap().uid, front_uid);
+    assert_eq!(app.session.document_selection_revision(), rev_before);
+
+    // Background file.open loads a file from disk without taking the front tab.
+    let opened = handle(&mut app, "engine.execute", json!({"command": "file.open", "params": {"path": path, "background": true}})).unwrap();
+    let bg_open_id = opened["id"].as_u64().unwrap();
+    assert_eq!(app.session.ds().unwrap().uid, front_uid);
+    assert_eq!(app.session.document_selection_revision(), rev_before);
+
+    // Re-opening an already-open file in the background also leaves the front tab alone.
+    let again = handle(&mut app, "engine.execute", json!({"command": "file.open", "params": {"path": path, "background": true}})).unwrap();
+    assert_eq!(again["id"].as_u64(), Some(bg_open_id));
+    assert_eq!(app.session.ds().unwrap().uid, front_uid);
+
+    // Closing background tabs by id leaves the front tab in place.
+    handle(&mut app, "engine.execute", json!({"command": "file.close", "params": {"id": bg_new_id}})).unwrap();
+    handle(&mut app, "engine.execute", json!({"command": "file.close", "params": {"id": bg_open_id}})).unwrap();
+    assert_eq!(app.session.docs.len(), 1);
+    assert_eq!(app.session.ds().unwrap().uid, front_uid);
+    let _ = std::fs::remove_dir_all(&dir);
+}

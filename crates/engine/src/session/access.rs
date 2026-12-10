@@ -10,10 +10,14 @@ pub struct Forward {
 
 impl Session {
     /// Explicit file or prototype selection keeps the selected tab in front after a targeted call.
-    pub(super) fn command_shows_document(command: &str) -> bool {
+    /// Background opens and creations (`background: true`) keep the current front tab untouched.
+    pub(super) fn command_shows_document(command: &str, params: &Value) -> bool {
+        if matches!(command, "file.new" | "file.newBoard" | "file.open") && params.get("background").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
         matches!(
             command,
-            "file.new" | "file.open" | "file.reopenClosed" | "doc.switch" | "doc.nextTab" | "doc.previousTab" | "proto.present" | "proto.preview"
+            "file.new" | "file.newBoard" | "file.open" | "file.reopenClosed" | "doc.switch" | "doc.nextTab" | "doc.previousTab" | "proto.present" | "proto.preview"
         )
     }
 

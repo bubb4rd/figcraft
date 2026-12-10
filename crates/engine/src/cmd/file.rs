@@ -56,36 +56,48 @@ use version::{autosave, compare_versions, restore_version, save_version, version
 /// A new file of `kind` in a tab of its own.
 fn new_file(s: &mut Session, p: &Value, kind: FileKind) -> Result<Value> {
     let name = string(p, "name").unwrap_or_else(|| if kind == FileKind::Board { "Untitled board" } else { "Untitled" }.into());
+    let background = boolean(p, "background").unwrap_or(false) && !s.docs.is_empty();
     let mut doc = Document::new(name);
     doc.kind = kind;
     // A property of the page from here on: a later change of theme leaves it alone. Boards are
     // light whatever the theme.
-    let background = if kind == FileKind::Board { BOARD_PAGE } else { s.new_page_background() };
+    let background_color = if kind == FileKind::Board { BOARD_PAGE } else { s.new_page_background() };
     for page in doc.pages.clone() {
         if let Some(NodeKind::Page { background: b, .. }) = doc.node_mut(page).map(|n| &mut n.kind) {
-            *b = background;
+            *b = background_color;
         }
     }
-    s.docs.push(DocState::new(doc, None));
-    s.active = s.docs.len() - 1;
-    Ok(json!({"index": s.active, "kind": kind.id()}))
+    let ds = DocState::new(doc, None);
+    let uid = ds.uid;
+    s.docs.push(ds);
+    let index = s.docs.len() - 1;
+    if !background {
+        s.active = index;
+    }
+    Ok(json!({"index": index, "id": uid, "kind": kind.id()}))
 }
 
 /// File commands shared by the UI, CLI and automation, including conflict-safe saves and refresh.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        spec!("file.new", "New design file", "{name?}", false, |s, p| new_file(s, p, FileKind::Design)),
+        spec!(
+            "file.new",
+            "New design file",
+            "{name?, background? (open in a background tab without switching the active tab)}",
+            false,
+            |s, p| new_file(s, p, FileKind::Design)
+        ),
         spec!(
             "file.newBoard",
             "New board",
-            "{name?}  a board: sticky notes, shapes with text, connectors, marker and stamps on a light page",
+            "{name?, background? (open in a background tab without switching the active tab)}  a board: sticky notes, shapes with text, connectors, marker and stamps on a light page",
             false,
             |s, p| new_file(s, p, FileKind::Board)
         ),
         spec!(
             "file.open",
             "Open",
-            "{path | data (base64) + name (tells the format; opens as a new unsaved document), variables? (REST: the local variables JSON as an object, JSON text or a path; default `<name>.variables.json` or `variables.json` next to the file), higherFigLimits? (.fig: allow more memory for this open), reload? (a file already open: read it again into its tab, which must have no unsaved changes)} (.figcraft, .json: FigCraft or REST API file JSON, .fig (best effort), .penpot, .sketch (Sketch 48 or newer, best effort), .xd (Adobe XD, best effort), .svg, .png, .jpg …); REST, .fig, .penpot, .sketch and .xd imports return `warnings`; a file opened anew returns `summary` {name, pages, layers, images} (one that was already open returns its `index`, with `stale: true` when the file changed on disk since the tab read or saved it, or `reloaded: true` after `reload`)",
+            "{path | data (base64) + name (tells the format; opens as a new unsaved document), variables? (REST: the local variables JSON as an object, JSON text or a path; default `<name>.variables.json` or `variables.json` next to the file), higherFigLimits? (.fig: allow more memory for this open), reload? (a file already open: read it again into its tab, which must have no unsaved changes), background? (open in a background tab without switching the active tab)} (.figcraft, .json: FigCraft or REST API file JSON, .fig (best effort), .penpot, .sketch (Sketch 48 or newer, best effort), .xd (Adobe XD, best effort), .svg, .png, .jpg …); REST, .fig, .penpot, .sketch and .xd imports return `warnings`; a file opened anew returns `summary` {name, pages, layers, images} (one that was already open returns its `index` and `id`, with `stale: true` when the file changed on disk since the tab read or saved it, or `reloaded: true` after `reload`)",
             false,
             open
         ),
@@ -186,7 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             super::create::place_image
         ),
-        spec!("file.close", "Close tab", "{index?, force? (discard unsaved changes)}", false, close),
+        spec!("file.close", "Close tab", "{index?, id? (document uid or file link from doc.list), force? (discard unsaved changes)}", false, close),
         spec!(
             "file.reopenClosed",
             "Reopen closed tab",
@@ -238,9 +250,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let ds = s.ds()?;
             let mut d = (*ds.doc).clone();
             d.name = format!("{} (Copy)", d.name);
-            s.docs.push(DocState::new(d, None));
+            let copied = DocState::new(d, None);
+            let uid = copied.uid;
+            s.docs.push(copied);
             s.active = s.docs.len() - 1;
-            Ok(json!({"index": s.active}))
+            Ok(json!({"index": s.active, "id": uid}))
         }),
         spec!("file.revert", "Revert to saved", "{}  leave the live session first, if any", false, |s, _| {
             revert(s)?;
@@ -347,13 +361,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"index": s.active}))
             }
         ),
-        spec!("doc.switch", "Switch document", "{index}", false, |s, p| {
-            let i = req_index("doc.switch", p, "index")?;
+        spec!("doc.switch", "Switch document", "{index?, id? (document uid or file link from doc.list)}", false, |s, p| {
+            let i = if let Some(target) = get(p, "id") {
+                let uid = s.document_uid(target)?;
+                s.docs.iter().position(|d| d.uid == uid).ok_or_else(|| bad("doc.switch", "no such document"))?
+            } else {
+                req_index("doc.switch", p, "index")?
+            };
             if i >= s.docs.len() {
                 return Err(bad("doc.switch", "no such document"));
             }
             s.active = i;
-            ok()
+            Ok(json!({"ok": true, "index": i, "id": s.docs[i].uid}))
         }),
         spec!("doc.nextTab", "Next tab", "{}", false, |s, _| cycle_doc(s, 1)),
         spec!("doc.previousTab", "Previous tab", "{}", false, |s, _| cycle_doc(s, -1)),
@@ -536,7 +555,14 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn close(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = if get(p, "index").is_none() { s.active } else { req_index("file.close", p, "index")? };
+    let i = if let Some(target) = get(p, "id") {
+        let uid = s.document_uid(target)?;
+        s.docs.iter().position(|d| d.uid == uid).ok_or_else(|| bad("file.close", "no such document"))?
+    } else if get(p, "index").is_none() {
+        s.active
+    } else {
+        req_index("file.close", p, "index")?
+    };
     let Some(ds) = s.docs.get(i) else { return Err(bad("file.close", "no such document")) };
     // A branch tab's edits are in its main file already (which then has unsaved changes).
     if ds.branch_of.is_none() && ds.is_dirty() && !boolean(p, "force").unwrap_or(false) {
@@ -573,7 +599,8 @@ fn cycle_doc(s: &mut Session, dir: i64) -> Result<Value> {
         return Err(crate::EngineError::NoDocument);
     }
     s.active = (s.active as i64 + dir).rem_euclid(n) as usize;
-    Ok(json!({"index": s.active}))
+    let uid = s.docs.get(s.active).map(|d| d.uid);
+    Ok(json!({"index": s.active, "id": uid}))
 }
 
 #[cfg(test)]

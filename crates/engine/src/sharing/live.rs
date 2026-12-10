@@ -423,7 +423,7 @@ impl Lives {
     }
 
     /// The session of document `uid`: the one that syncs it, or will once it is published.
-    fn doc(&self, uid: u64) -> Option<&Live> {
+    pub(crate) fn doc(&self, uid: u64) -> Option<&Live> {
         self.sessions.values().find(|l| l.doc_uid == Some(uid))
     }
 

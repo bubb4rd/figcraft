@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::backend::Backend;
 use crate::prompts;
 use crate::resources;
-use crate::tools::{call_tool, tool_definitions};
+use crate::tools::{DOCUMENT_TOOLS, call_tool, tool_definitions};
 
 /// The MCP revision we implement.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -60,6 +60,36 @@ A layer link the user copied (Copy link to selection, Cmd/Ctrl+L: figcraft://nod
 goes, and as that layer's resource. \
 prompts/list has workflows, including fix_comments, design_review and implement_design (build the selected design in a codebase).";
 
+/// Commands that operate on the session or app as a whole rather than a single bound document:
+/// sticky session binding must not inject `document` into them, so an agent can still list open
+/// files, open or create another file, or switch tabs even after its previously bound tab closed.
+fn is_session_global_command(cmd: &str, params: &Value) -> bool {
+    if matches!(
+        cmd,
+        "doc.list"
+            | "doc.switch"
+            | "doc.nextTab"
+            | "doc.previousTab"
+            | "doc.home"
+            | "file.new"
+            | "file.newBoard"
+            | "file.open"
+            | "file.openRecent"
+            | "file.reopenClosed"
+            | "file.refresh"
+            | "file.recover"
+            | "file.moveTab"
+            | "text.fonts"
+    ) {
+        return true;
+    }
+    if cmd == "file.close" {
+        // Explicit `index` or `id` names the tab to close directly; without either, target the bound doc.
+        return params.get("index").is_some_and(|v| !v.is_null()) || params.get("id").is_some_and(|v| !v.is_null());
+    }
+    ["window.", "pref.", "font.", "projects."].iter().any(|prefix| cmd.starts_with(prefix))
+}
+
 /// An MCP server bound to one backend.
 pub struct Server {
     backend: Box<dyn Backend>,
@@ -70,6 +100,10 @@ pub struct Server {
     /// The client's name from `initialize` (`clientInfo.title`, else `.name`; empty until then):
     /// every command runs as this AI agent, so its comments are signed with it, not the user's name.
     agent: String,
+    /// The document uid this MCP session is sticky-bound to (set by `open_file`, `file.new`,
+    /// `doc.switch`, etc.): omitted `document` arguments on document-scoped tools default here
+    /// instead of drifting to whatever tab is currently in front.
+    bound_document: Option<Value>,
 }
 
 /// The backend as the MCP client's AI agent: `engine.execute` carries its name (`agent`).
@@ -134,7 +168,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend, initialized: false, roots: None, agent: String::new() }
+        Self { backend, initialized: false, roots: None, agent: String::new(), bound_document: None }
     }
 
     /// Confine the files every request reads and writes to `roots` (see
@@ -271,6 +305,79 @@ impl Server {
         AsAgent { inner: self.backend.as_mut(), agent: &self.agent }
     }
 
+    /// Inject the session's sticky `bound_document` into document-scoped calls that omitted
+    /// `document`, so concurrent tabs or another agent opening a file cannot silently redirect calls.
+    fn apply_bound_document(&self, tool: &str, args: &mut Value) {
+        let Some(bound) = &self.bound_document else { return };
+        if !DOCUMENT_TOOLS.contains(&tool) {
+            return;
+        }
+        if args.is_null() {
+            *args = json!({});
+        }
+        let Some(obj) = args.as_object_mut() else { return };
+        if obj.get("document").is_some_and(|v| !v.is_null()) {
+            return;
+        }
+        // A window screenshot captures whatever is in front; binding it to a background tab would fail.
+        if tool == "screenshot" && obj.get("window").is_some_and(|v| matches!(v, Value::Bool(true) | Value::Number(_))) {
+            return;
+        }
+        if tool == "run_command" {
+            let cmd = obj.get("command").and_then(Value::as_str).unwrap_or_default();
+            let params = obj.get("params").unwrap_or(&Value::Null);
+            if is_session_global_command(cmd, params) {
+                return;
+            }
+        }
+        obj.insert("document".into(), bound.clone());
+    }
+
+    /// Update `bound_document` when a tool call opens, creates, switches or closes a document.
+    fn update_bound_document(&mut self, tool: &str, args: &Value, result: &crate::tools::ToolResult) {
+        if result.is_error {
+            return;
+        }
+        let parsed: Option<Value> = serde_json::from_str(result.first_text()).ok();
+        match tool {
+            "open_file" => {
+                let id = parsed
+                    .as_ref()
+                    .and_then(|v| v.pointer("/opened/id").or_else(|| v.pointer("/document/id")))
+                    .filter(|v| !v.is_null())
+                    .cloned();
+                if let Some(id) = id {
+                    self.bound_document = Some(id);
+                }
+            }
+            "run_command" => {
+                let cmd = args.get("command").and_then(Value::as_str).unwrap_or_default();
+                match cmd {
+                    "file.new" | "file.newBoard" | "file.open" | "file.reopenClosed" | "file.duplicate" | "doc.switch" | "doc.nextTab"
+                    | "doc.previousTab" => {
+                        if let Some(id) = parsed.as_ref().and_then(|v| v.get("id")).filter(|v| !v.is_null()).cloned() {
+                            self.bound_document = Some(id);
+                        }
+                    }
+                    "file.close" => {
+                        let params = args.get("params").unwrap_or(&Value::Null);
+                        let closed_explicit = params.get("id").filter(|v| !v.is_null());
+                        let closed_bound = match (closed_explicit, &self.bound_document) {
+                            (Some(id), Some(bound)) => id == bound,
+                            (None, _) if params.get("index").is_none_or(Value::is_null) => true,
+                            _ => false,
+                        };
+                        if closed_bound {
+                            self.bound_document = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         match method {
             "initialize" => {
@@ -292,14 +399,17 @@ impl Server {
             "tools/list" => Ok(json!({"tools": tool_definitions()})),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or((INVALID_PARAMS, "missing tool `name` (a string)".to_string()))?;
-                let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+                let mut args = params.get("arguments").cloned().unwrap_or(Value::Null);
                 if !(args.is_object() || args.is_null()) {
                     return Err((INVALID_PARAMS, "`arguments` must be an object".into()));
                 }
                 if !crate::tools::TOOL_NAMES.contains(&name) {
                     return Err((INVALID_PARAMS, format!("unknown tool `{name}`")));
                 }
-                Ok(call_tool(&mut self.as_agent(), name, &args).to_value())
+                self.apply_bound_document(name, &mut args);
+                let result = call_tool(&mut self.as_agent(), name, &args);
+                self.update_bound_document(name, &args, &result);
+                Ok(result.to_value())
             }
             "resources/list" => Ok(resources::list(&mut self.as_agent())),
             "resources/templates/list" => Ok(resources::templates()),

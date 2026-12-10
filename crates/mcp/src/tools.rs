@@ -124,7 +124,7 @@ pub const TOOL_NAMES: &[&str] = &[
 ];
 
 /// The tools that take `document`: they act on the file it names instead of the one in front.
-const DOCUMENT_TOOLS: &[&str] = &[
+pub(crate) const DOCUMENT_TOOLS: &[&str] = &[
     "run_command",
     "batch",
     "create_node",
@@ -414,12 +414,13 @@ fn tools() -> Vec<Value> {
         tool(
             "open_file",
             "Open file",
-            "Open a .figcraft or .json document (FigCraft or REST API file JSON), a .fig, .sketch or .xd file (best effort, with `warnings` for what wasn't imported; .sketch from Sketch 48 or newer, .xd from Adobe XD), an .svg (becomes vectors) or an image (becomes an image layer) as the active document. Returns the new document's summary.",
+            "Open a .figcraft or .json document (FigCraft or REST API file JSON), a .fig, .sketch or .xd file (best effort, with `warnings` for what wasn't imported; .sketch from Sketch 48 or newer, .xd from Adobe XD), an .svg (becomes vectors) or an image (becomes an image layer). With an attached app, opens in a background tab by default (`background: true`) so the user's active tab stays in front, and binds this MCP session to the opened document. Returns the document's summary.",
             obj(
                 json!({
                     "path": string("File path"),
                     "variables": {"description": "REST API file JSON only: the local variables JSON (`GET /v1/files/:key/variables/local`) as a path or the JSON object. Default: `<name>.variables.json` or `variables.json` next to the file."},
                     "reload": boolean("A file that is already open: read it again from disk into its tab (refused while the tab has unsaved changes). Without it, the result says `stale: true` when the file changed on disk since the tab read or saved it"),
+                    "background": boolean("Open in a background tab without switching the user's active tab or window (default: true when attached to an open FigCraft window; false brings it to the front)"),
                 }),
                 &["path"],
             ),
@@ -1385,8 +1386,20 @@ fn open_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
     if let Some(reload) = a.get("reload").filter(|v| !v.is_null()) {
         params["reload"] = reload.clone();
     }
+    let background = match a.get("background") {
+        None | Some(Value::Null) => b.has_ui(),
+        Some(Value::Bool(v)) => *v,
+        Some(_) => return Err("`background` must be true or false".into()),
+    };
+    if background {
+        params["background"] = json!(true);
+    }
     let r = exec(b, "file.open", params)?;
-    let doc = b.call("document.inspect", json!({"depth": 1}))?;
+    let mut inspect_params = json!({"depth": 1});
+    if let Some(id) = r.get("id").filter(|v| !v.is_null()) {
+        inspect_params["document"] = id.clone();
+    }
+    let doc = b.call("document.inspect", inspect_params)?;
     Ok(ToolResult::json(&json!({"opened": r, "document": doc})))
 }
 
