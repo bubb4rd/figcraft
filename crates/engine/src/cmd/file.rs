@@ -80,13 +80,9 @@ fn new_file(s: &mut Session, p: &Value, kind: FileKind) -> Result<Value> {
 /// File commands shared by the UI, CLI and automation, including conflict-safe saves and refresh.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        spec!(
-            "file.new",
-            "New design file",
-            "{name?, background? (open in a background tab without switching the active tab)}",
-            false,
-            |s, p| new_file(s, p, FileKind::Design)
-        ),
+        spec!("file.new", "New design file", "{name?, background? (open in a background tab without switching the active tab)}", false, |s, p| {
+            new_file(s, p, FileKind::Design)
+        }),
         spec!(
             "file.newBoard",
             "New board",

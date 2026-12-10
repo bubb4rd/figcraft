@@ -427,7 +427,11 @@ impl Touches {
 /// Preserves local-only fields that collaboration replicas do not track (`published`,
 /// `current_page`, `fonts`) and keeps lazy [`figcraft_doc::ImageData`] handles from `current`
 /// or `before` so in-place saves never lose lazy image backing stores.
-pub fn selective_revert(before: &figcraft_doc::Document, after: &figcraft_doc::Document, current: &figcraft_doc::Document) -> Result<figcraft_doc::Document, Error> {
+pub fn selective_revert(
+    before: &figcraft_doc::Document,
+    after: &figcraft_doc::Document,
+    current: &figcraft_doc::Document,
+) -> Result<figcraft_doc::Document, Error> {
     let r_before = Replica::new(before.clone());
     let d_step = crate::diff(&r_before, after)?;
     let d_inter = crate::diff(&d_step.replica, current)?;

@@ -82,7 +82,11 @@ fn selective_undo_respects_properties_later_overwritten_by_an_agent() {
     assert_eq!(s.execute("edit.undo", &json!({})).unwrap()["undone"], true);
     let node = s.doc().unwrap().node(r).unwrap();
     assert!((node.opacity - 1.0).abs() < 1e-6, "untainted property should revert (got {})", node.opacity);
-    assert!((node.transform.translation().x - 250.0).abs() < 1e-6, "agent-overwritten property should stay 250 (got {})", node.transform.translation().x);
+    assert!(
+        (node.transform.translation().x - 250.0).abs() < 1e-6,
+        "agent-overwritten property should stay 250 (got {})",
+        node.transform.translation().x
+    );
 }
 
 #[test]

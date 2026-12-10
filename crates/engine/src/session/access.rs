@@ -17,7 +17,15 @@ impl Session {
         }
         matches!(
             command,
-            "file.new" | "file.newBoard" | "file.open" | "file.reopenClosed" | "doc.switch" | "doc.nextTab" | "doc.previousTab" | "proto.present" | "proto.preview"
+            "file.new"
+                | "file.newBoard"
+                | "file.open"
+                | "file.reopenClosed"
+                | "doc.switch"
+                | "doc.nextTab"
+                | "doc.previousTab"
+                | "proto.present"
+                | "proto.preview"
         )
     }
 

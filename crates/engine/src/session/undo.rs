@@ -205,14 +205,8 @@ impl Session {
                 ds.page = e.page;
             }
         }
-        let redo = HistoryEntry {
-            label: e.label,
-            doc: pre_undo,
-            after: Some(ds.doc.clone()),
-            selection: pre_sel,
-            page: pre_page,
-            actor: actor.clone(),
-        };
+        let redo =
+            HistoryEntry { label: e.label, doc: pre_undo, after: Some(ds.doc.clone()), selection: pre_sel, page: pre_page, actor: actor.clone() };
         ds.history.redo_mut(&actor).push(redo);
         ds.clean_selection();
         ds.revision += 1;
@@ -274,14 +268,7 @@ impl Session {
             cmd::facilitate::keep(&pre_redo, &mut reapplied);
             ds.doc = reapplied;
         }
-        let undo = HistoryEntry {
-            label: e.label,
-            doc: pre_redo,
-            after: Some(ds.doc.clone()),
-            selection: pre_sel,
-            page: pre_page,
-            actor,
-        };
+        let undo = HistoryEntry { label: e.label, doc: pre_redo, after: Some(ds.doc.clone()), selection: pre_sel, page: pre_page, actor };
         ds.history.undo.push(undo);
         ds.selection = e.selection;
         if ds.doc.pages.contains(&e.page) {

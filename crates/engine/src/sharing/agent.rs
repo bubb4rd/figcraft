@@ -102,7 +102,8 @@ impl Session {
         let before = before.filter(|b| b.0 == uid);
         let moved = before.as_ref().is_some_and(|b| b.3 != page);
         let now_layers = before.and_then(|(_, doc, sel, _)| touched(&doc, &ds.doc, &sel, &ds.selection));
-        let now_layers = if moved { Some(now_layers.unwrap_or_default().into_iter().filter(|n| ds.doc.page_of(*n) == Some(page)).collect()) } else { now_layers };
+        let now_layers =
+            if moved { Some(now_layers.unwrap_or_default().into_iter().filter(|n| ds.doc.page_of(*n) == Some(page)).collect()) } else { now_layers };
         let kept = self
             .agent_presences
             .get(&key)

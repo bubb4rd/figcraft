@@ -353,11 +353,8 @@ impl Server {
         let parsed: Option<Value> = serde_json::from_str(result.first_text()).ok();
         match tool {
             "open_file" => {
-                let id = parsed
-                    .as_ref()
-                    .and_then(|v| v.pointer("/opened/id").or_else(|| v.pointer("/document/id")))
-                    .filter(|v| !v.is_null())
-                    .cloned();
+                let id =
+                    parsed.as_ref().and_then(|v| v.pointer("/opened/id").or_else(|| v.pointer("/document/id"))).filter(|v| !v.is_null()).cloned();
                 if let Some(id) = id {
                     self.bound_document = Some(id);
                 }

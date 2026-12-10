@@ -276,3 +276,39 @@ fn background_new_open_and_close_by_id_keep_the_front_tab() {
     assert_eq!(app.session.ds().unwrap().uid, front_uid);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agent_command_waits_for_active_drag_on_same_doc_but_not_on_other_doc() {
+    let (mut app, back) = two_files();
+    let front = app.session.ds().unwrap().uid;
+    app.session.begin_interaction("Move").unwrap();
+
+    let (tx_front, rx_front) = std::sync::mpsc::channel();
+    let (tx_back, rx_back) = std::sync::mpsc::channel();
+    app.control_queue.push(super::ControlRequest {
+        id: json!(1),
+        method: "engine.execute".into(),
+        params: json!({"agent": "Claude", "document": front, "command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 20, "height": 20}}),
+        reply: tx_front,
+        state: super::RequestGate::new(),
+        roots: None,
+    });
+    app.control_queue.push(super::ControlRequest {
+        id: json!(2),
+        method: "engine.execute".into(),
+        params: json!({"agent": "Claude", "document": back, "command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 20, "height": 20}}),
+        reply: tx_back,
+        state: super::RequestGate::new(),
+        roots: None,
+    });
+
+    let ctx = egui::Context::default();
+    super::drain(&mut app, &ctx);
+    assert!(rx_back.try_recv().is_ok(), "other document is not blocked by front drag");
+    assert!(rx_front.try_recv().is_err(), "front document defers agent mutation until drag finishes");
+
+    app.session.commit_interaction().unwrap();
+    super::drain(&mut app, &ctx);
+    assert!(rx_front.try_recv().is_ok(), "deferred agent mutation runs as soon as drag ends");
+    assert_eq!(layers(&app, 1), 1);
+}

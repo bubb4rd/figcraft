@@ -795,10 +795,39 @@ fn settle_arrival(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, n
     figcraft_engine::file_access::confined(r.roots.as_ref(), || commit_shot(&r.state, &r.id, &r.reply, r.deadline, &app.clock, encoded));
 }
 
+/// Frame time budget for draining queued control requests on the UI thread: at least one request
+/// runs per frame, then remaining requests yield to the next frame so multi-agent bursts never
+/// stall interactive panning or dragging.
+const CONTROL_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Whether `r` is an agent command targeting a document whose human drag gesture (`interaction`)
+/// is in progress: deferring it until the gesture ends prevents `Session::preview` from clobbering
+/// the agent's edit on the next pointer-move frame.
+fn waits_for_interaction(app: &FigApp, r: &ControlRequest) -> bool {
+    if r.method != "engine.execute" || r.params.get("agent").is_none_or(Value::is_null) {
+        return false;
+    }
+    let uid = match document_of(&r.params) {
+        Some(target) => app.session.document_uid(target).ok(),
+        None => app.session.ds().ok().map(|d| d.uid),
+    };
+    uid.is_some_and(|u| app.session.docs.iter().any(|d| d.uid == u && d.interaction.is_some()))
+}
+
 /// Admit queued captures for the window drawing now; other windows keep waiting for their frame.
 fn admit_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now: f64) {
-    for r in std::mem::take(&mut app.control_queue) {
+    let started = web_time::Instant::now();
+    let mut processed = 0usize;
+    let mut queued = std::mem::take(&mut app.control_queue).into_iter();
+    while let Some(r) = queued.next() {
+        if processed > 0 && started.elapsed() >= CONTROL_FRAME_BUDGET {
+            app.control_queue.push(r);
+            app.control_queue.extend(queued);
+            ctx.request_repaint();
+            break;
+        }
         route_queued(app, ctx, viewport, now, r);
+        processed += 1;
     }
 }
 
@@ -831,6 +860,11 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
     }
     #[cfg(not(target_arch = "wasm32"))]
     if crate::control_async::waits_for_save(app, &r) {
+        app.control_queue.push(r);
+        return;
+    }
+    if waits_for_interaction(app, &r) {
+        ctx.request_repaint();
         app.control_queue.push(r);
         return;
     }
@@ -1794,9 +1828,7 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
                 params["ids"] = json!(ids);
             }
             let agent_session = p.get("agentSession").and_then(Value::as_str);
-            in_document(app, p, |s| {
-                s.with_agent_context(agent_session, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
-            })
+            in_document(app, p, |s| s.with_agent_context(agent_session, |s| s.execute("file.export", &params).map_err(|e| e.to_string())))
         }
         "app.quit" => {
             // With Keep unsaved files when quitting on, unsaved files are kept for the next start
