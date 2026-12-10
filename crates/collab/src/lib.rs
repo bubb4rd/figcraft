@@ -45,7 +45,7 @@ pub use client::{Client, HISTORY_LIMIT};
 pub use diff::{Diff, diff};
 pub use docprops::{hashed_images, hashes_to, put_images};
 pub use figcraft_doc::{Document, NodeId};
-pub use history::{BatchKind, Notice};
+pub use history::{BatchKind, Notice, selective_revert};
 pub use message::{
     Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, EditingText, Hello, Peer,
     Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal,

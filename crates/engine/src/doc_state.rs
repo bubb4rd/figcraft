@@ -16,19 +16,61 @@ pub enum ActorId {
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
     pub label: String,
+    /// Document snapshot before the step (for undo) or before the undo (for redo).
     pub doc: Arc<Document>,
+    /// Document snapshot right after the step ran, used when selectively reverting across
+    /// another actor's intervening edits (`None` falls back to snapshot-only behavior).
+    pub after: Option<Arc<Document>>,
     pub selection: Vec<NodeId>,
     pub page: NodeId,
+    /// Who made this edit (so `Ctrl/Cmd+Z` only undoes the human's own steps and each MCP
+    /// agent's `undo` only undoes its own steps).
+    pub actor: ActorId,
 }
+
+/// Default per-agent undo history cap so a chatty agent cannot evict human undo steps.
+pub const DEFAULT_AGENT_HISTORY_LIMIT: usize = 250;
 
 #[derive(Clone, Debug, Default)]
 pub struct History {
     pub undo: Vec<HistoryEntry>,
+    /// The human user's redo stack (preserved across agent edits).
     pub redo: Vec<HistoryEntry>,
+    /// Per-agent redo stacks (keyed by agent session/name).
+    pub agent_redo: BTreeMap<String, Vec<HistoryEntry>>,
     pub limit: usize,
-    /// Inside a group, the undo depth just after the step the group pushed: the group's later
+    pub agent_limit: usize,
+    /// Inside a group, the undo entry index for the active group's step: the group's later
     /// edits add to that step instead of keeping a snapshot each (#1099).
     pub(crate) group_step: Option<usize>,
+}
+
+impl History {
+    /// Mutable reference to `actor`'s own redo stack.
+    pub(crate) fn redo_mut(&mut self, actor: &ActorId) -> &mut Vec<HistoryEntry> {
+        match actor {
+            ActorId::Human => &mut self.redo,
+            ActorId::Agent(id) => self.agent_redo.entry(id.clone()).or_default(),
+        }
+    }
+
+    /// Reference to `actor`'s own redo stack.
+    pub(crate) fn redo_for(&self, actor: &ActorId) -> &[HistoryEntry] {
+        match actor {
+            ActorId::Human => &self.redo,
+            ActorId::Agent(id) => self.agent_redo.get(id).map_or(&[], Vec::as_slice),
+        }
+    }
+
+    /// Clear only `actor`'s redo stack.
+    pub(crate) fn clear_redo(&mut self, actor: &ActorId) {
+        match actor {
+            ActorId::Human => self.redo.clear(),
+            ActorId::Agent(id) => {
+                self.agent_redo.remove(id);
+            }
+        }
+    }
 }
 
 /// An in-progress gesture: the document before it started, so previews re-apply from scratch.
@@ -193,7 +235,7 @@ impl DocState {
             doc,
             selection: Vec::new(),
             page,
-            history: History { limit: 1000, ..Default::default() },
+            history: History { limit: 1000, agent_limit: DEFAULT_AGENT_HISTORY_LIMIT, ..Default::default() },
             path,
             revision: 1,
             view: ViewState::default(),
@@ -299,9 +341,23 @@ impl DocState {
         }
         for e in &mut self.history.undo {
             pin_doc(&mut e.doc)?;
+            if let Some(after) = e.after.as_mut() {
+                pin_doc(after)?;
+            }
         }
         for e in &mut self.history.redo {
             pin_doc(&mut e.doc)?;
+            if let Some(after) = e.after.as_mut() {
+                pin_doc(after)?;
+            }
+        }
+        for stack in self.history.agent_redo.values_mut() {
+            for e in stack {
+                pin_doc(&mut e.doc)?;
+                if let Some(after) = e.after.as_mut() {
+                    pin_doc(after)?;
+                }
+            }
         }
         if let Some(i) = self.interaction.as_mut() {
             pin_doc(&mut i.doc)?;
@@ -364,13 +420,30 @@ impl DocState {
         self.checkpoint = Some(self.doc.clone());
     }
 
-    /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
-    pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
-        self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page });
-        if self.history.undo.len() > self.history.limit.max(1) {
-            self.history.undo.remove(0);
+    /// Push a snapshot undo step for `actor`: the document moved from `before` to `after`
+    /// (shown with `selection` on `page`). Enforces per-actor history caps and clears only
+    /// `actor`'s own redo stack so an agent's edit never wipes out the user's redo history.
+    pub(crate) fn push_undo(
+        &mut self,
+        actor: ActorId,
+        label: &str,
+        before: Arc<Document>,
+        after: Arc<Document>,
+        selection: Vec<NodeId>,
+        page: NodeId,
+    ) {
+        self.history.clear_redo(&actor);
+        let cap = match actor {
+            ActorId::Human => self.history.limit.max(1),
+            ActorId::Agent(_) => self.history.agent_limit.max(1),
+        };
+        self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, after: Some(after), selection, page, actor: actor.clone() });
+        let count = self.history.undo.iter().filter(|e| e.actor == actor).count();
+        if count > cap
+            && let Some(oldest) = self.history.undo.iter().position(|e| e.actor == actor)
+        {
+            self.history.undo.remove(oldest);
         }
-        self.history.redo.clear();
     }
 
     pub fn is_dirty(&self) -> bool {

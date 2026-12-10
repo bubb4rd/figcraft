@@ -383,14 +383,19 @@ impl Session {
             return self.live_edit(uid, label);
         }
         let grouped = self.group_depth > 0;
+        let actor = self.current_actor();
         if let (Some(label), Some(ds)) = (label, self.docs.iter_mut().find(|d| d.uid == uid)) {
+            let after = ds.doc.clone();
             // A group becomes one step at its end: its edits add to the step it already pushed,
             // so a long batch keeps one snapshot, not one per edit (#1099).
             if grouped && ds.history.group_step == Some(ds.history.undo.len()) {
-                ds.history.redo.clear();
+                if let Some(last) = ds.history.undo.last_mut() {
+                    last.after = Some(after);
+                }
+                ds.history.clear_redo(&actor);
                 return;
             }
-            ds.push_undo(label, before, selection, page);
+            ds.push_undo(actor, label, before, after, selection, page);
             if grouped {
                 ds.history.group_step = Some(ds.history.undo.len());
             }

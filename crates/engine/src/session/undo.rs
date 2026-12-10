@@ -12,7 +12,9 @@ struct GroupDocCheckpoint {
     /// An undo inside pops undo steps; a failed group has to bring them back.
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
+    agent_redo: std::collections::BTreeMap<String, Vec<HistoryEntry>>,
     limit: usize,
+    agent_limit: usize,
     group_step: Option<usize>,
     /// A rolled-back `image.syncEdits` must leave its saves to be taken in again.
     image_edits: Vec<cmd::image::ImageEdit>,
@@ -37,22 +39,34 @@ struct GroupCheckpoint {
 }
 
 impl Session {
-    /// How many undo and redo steps the active document has (the user's own in a live session).
+    /// How many undo and redo steps the current actor has on the active document (the user's own
+    /// in a live session or when agents also edited a local file).
     pub fn undo_depth(&self) -> (usize, usize) {
+        let actor = self.current_actor();
         match self.ds() {
             Ok(ds) if self.live_doc(ds.uid) => self.live().client().map_or((0, 0), figcraft_collab::Client::history_len),
-            Ok(ds) => (ds.history.undo.len(), ds.history.redo.len()),
+            Ok(ds) => (ds.history.undo.iter().filter(|e| e.actor == actor).count(), ds.history.redo_for(&actor).len()),
             Err(_) => (0, 0),
         }
     }
 
-    /// The labels of the active document's last `n` undo steps, the next one first.
+    /// Total undo and redo steps across all actors on the active document (for in-app diagnostics).
+    pub fn total_undo_depth(&self) -> (usize, usize) {
+        match self.ds() {
+            Ok(ds) if self.live_doc(ds.uid) => self.live().client().map_or((0, 0), figcraft_collab::Client::history_len),
+            Ok(ds) => (ds.history.undo.len(), ds.history.redo.len() + ds.history.agent_redo.values().map(Vec::len).sum::<usize>()),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// The labels of the active document's last `n` undo steps for the current actor, newest first.
     pub fn undo_labels(&self, n: usize) -> Vec<String> {
+        let actor = self.current_actor();
         match self.ds() {
             Ok(ds) if self.live_doc(ds.uid) => {
                 self.live().client().map(|c| c.undo_labels().rev().take(n).map(str::to_string).collect()).unwrap_or_default()
             }
-            Ok(ds) => ds.history.undo.iter().rev().take(n).map(|h| h.label.clone()).collect(),
+            Ok(ds) => ds.history.undo.iter().rev().filter(|e| e.actor == actor).take(n).map(|h| h.label.clone()).collect(),
             Err(_) => Vec::new(),
         }
     }
@@ -143,6 +157,7 @@ impl Session {
             return Ok(true);
         }
         let live = self.ds().is_ok_and(|d| self.live_doc(d.uid));
+        let actor = self.current_actor();
         let ds = self.ds_mut()?;
         if ds.preview.is_some() {
             return Err(EngineError::Disabled("edit.undo".into(), PREVIEW_READ_ONLY.into()));
@@ -161,18 +176,44 @@ impl Session {
             }
             return Ok(changed);
         }
-        let Some(e) = ds.history.undo.pop() else { return Ok(false) };
+        let Some(pos) = ds.history.undo.iter().rposition(|e| e.actor == actor) else { return Ok(false) };
+        let is_top = pos + 1 == ds.history.undo.len();
+        let e = ds.history.undo.remove(pos);
         if let Some(ve) = &mut ds.vector_edit {
             ve.box_angle = 0.0;
         }
-        let redo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page };
-        ds.doc = e.doc;
-        cmd::facilitate::keep(&redo.doc, &mut ds.doc);
-        ds.history.redo.push(redo);
-        ds.selection = e.selection;
-        if ds.doc.pages.contains(&e.page) {
-            ds.page = e.page;
+        let pre_undo = ds.doc.clone();
+        let pre_sel = ds.selection.clone();
+        let pre_page = ds.page;
+        if is_top {
+            ds.doc = e.doc;
+            cmd::facilitate::keep(&pre_undo, &mut ds.doc);
+            ds.selection = e.selection;
+            if ds.doc.pages.contains(&e.page) {
+                ds.page = e.page;
+            }
+        } else {
+            let after = e.after.as_deref().unwrap_or(pre_undo.as_ref());
+            let mut reverted = figcraft_collab::selective_revert(&e.doc, after, &pre_undo)
+                .map_err(|err| EngineError::Other(format!("selective undo failed: {err}")))?;
+            super::normalize(&mut reverted, &pre_undo);
+            let mut reverted = Arc::new(reverted);
+            cmd::facilitate::keep(&pre_undo, &mut reverted);
+            ds.doc = reverted;
+            ds.selection = e.selection;
+            if ds.doc.pages.contains(&e.page) {
+                ds.page = e.page;
+            }
         }
+        let redo = HistoryEntry {
+            label: e.label,
+            doc: pre_undo,
+            after: Some(ds.doc.clone()),
+            selection: pre_sel,
+            page: pre_page,
+            actor: actor.clone(),
+        };
+        ds.history.redo_mut(&actor).push(redo);
         ds.clean_selection();
         ds.revision += 1;
         let (uid, doc) = (ds.uid, ds.doc.clone());
@@ -195,6 +236,7 @@ impl Session {
             return Ok(true);
         }
         let live = self.ds().is_ok_and(|d| self.live_doc(d.uid));
+        let actor = self.current_actor();
         let ds = self.ds_mut()?;
         if ds.preview.is_some() {
             return Err(EngineError::Disabled("edit.redo".into(), PREVIEW_READ_ONLY.into()));
@@ -212,13 +254,34 @@ impl Session {
             }
             return Ok(changed);
         }
-        let Some(e) = ds.history.redo.pop() else { return Ok(false) };
+        let Some(e) = ds.history.redo_mut(&actor).pop() else { return Ok(false) };
         if let Some(ve) = &mut ds.vector_edit {
             ve.box_angle = 0.0;
         }
-        let undo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page };
-        ds.doc = e.doc;
-        cmd::facilitate::keep(&undo.doc, &mut ds.doc);
+        let pre_redo = ds.doc.clone();
+        let pre_sel = ds.selection.clone();
+        let pre_page = ds.page;
+        let fast_path = e.after.as_ref().is_none_or(|a| Arc::ptr_eq(a, &pre_redo));
+        if fast_path {
+            ds.doc = e.doc;
+            cmd::facilitate::keep(&pre_redo, &mut ds.doc);
+        } else {
+            let after = e.after.as_deref().unwrap_or(pre_redo.as_ref());
+            let mut reapplied = figcraft_collab::selective_revert(&e.doc, after, &pre_redo)
+                .map_err(|err| EngineError::Other(format!("selective redo failed: {err}")))?;
+            super::normalize(&mut reapplied, &pre_redo);
+            let mut reapplied = Arc::new(reapplied);
+            cmd::facilitate::keep(&pre_redo, &mut reapplied);
+            ds.doc = reapplied;
+        }
+        let undo = HistoryEntry {
+            label: e.label,
+            doc: pre_redo,
+            after: Some(ds.doc.clone()),
+            selection: pre_sel,
+            page: pre_page,
+            actor,
+        };
         ds.history.undo.push(undo);
         ds.selection = e.selection;
         if ds.doc.pages.contains(&e.page) {
@@ -330,6 +393,7 @@ impl Session {
             for saved in &before.docs {
                 let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) else { continue };
                 ds.history.limit = saved.limit;
+                ds.history.agent_limit = saved.agent_limit;
                 if label.is_some() {
                     ds.history.group_step = saved.group_step;
                     if !Arc::ptr_eq(&saved.doc, &ds.doc) && ds.interaction.is_none() {
@@ -373,7 +437,9 @@ impl Session {
                 undo: ds.history.undo.clone(),
                 // An edit inside clears redo; a failed group has to bring it back.
                 redo: ds.history.redo.clone(),
+                agent_redo: ds.history.agent_redo.clone(),
                 limit: ds.history.limit,
+                agent_limit: ds.history.agent_limit,
                 group_step: ds.history.group_step,
                 image_edits: ds.image_edits.clone(),
             })
@@ -393,6 +459,7 @@ impl Session {
         // The steps inside are dropped again below, so they mustn't push the oldest ones out.
         for ds in &mut self.docs {
             ds.history.limit = usize::MAX;
+            ds.history.agent_limit = usize::MAX;
             if own_step {
                 ds.history.group_step = None;
             }
@@ -417,11 +484,13 @@ impl Session {
         for saved in before.docs {
             if let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) {
                 ds.history.redo = saved.redo;
+                ds.history.agent_redo = saved.agent_redo;
                 ds.doc = saved.doc;
                 ds.selection = saved.selection;
                 ds.page = saved.page;
                 ds.history.undo = saved.undo;
                 ds.history.limit = saved.limit;
+                ds.history.agent_limit = saved.agent_limit;
                 ds.history.group_step = saved.group_step;
                 ds.image_edits = saved.image_edits;
                 cmd::image::forget_own_writes(ds);

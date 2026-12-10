@@ -419,3 +419,32 @@ impl Touches {
         self.nodes.contains(&id)
     }
 }
+
+/// Selectively revert a single local step that moved `before -> after` on top of `current`
+/// (which includes later edits by other actors), reverting only properties and nodes that
+/// nobody else modified between `after` and `current`.
+///
+/// Preserves local-only fields that collaboration replicas do not track (`published`,
+/// `current_page`, `fonts`) and keeps lazy [`figcraft_doc::ImageData`] handles from `current`
+/// or `before` so in-place saves never lose lazy image backing stores.
+pub fn selective_revert(before: &figcraft_doc::Document, after: &figcraft_doc::Document, current: &figcraft_doc::Document) -> Result<figcraft_doc::Document, Error> {
+    let r_before = Replica::new(before.clone());
+    let d_step = crate::diff(&r_before, after)?;
+    let d_inter = crate::diff(&d_step.replica, current)?;
+    let mut step = Step::new(0, "", 0, &r_before, &d_step.replica, &d_step.changes)?;
+    step.confirmed = true;
+    step.others_wrote(&Touches::of(&d_inter.changes));
+    let changes = step.toward(BACK, &d_inter.replica)?;
+    let mut out = d_inter.replica.clone();
+    out.apply(&changes, Mode::Lenient)?;
+    let mut doc = out.document().clone();
+    doc.published = current.published.clone();
+    doc.current_page = current.current_page;
+    doc.fonts = current.fonts.clone();
+    for (k, img) in &mut doc.images {
+        if let Some(orig) = current.images.get(k).or_else(|| before.images.get(k)) {
+            *img = orig.clone();
+        }
+    }
+    Ok(doc)
+}

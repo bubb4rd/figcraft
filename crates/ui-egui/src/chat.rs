@@ -1044,7 +1044,7 @@ impl Chat {
         self.running = true;
         self.document = session.ds().ok().map(|d| d.uid);
         self.turn_doc = session.ds().ok().map(|d| d.doc.clone());
-        self.turn_mark = Some(session.undo_depth().0);
+        self.turn_mark = Some(session.total_undo_depth().0);
         self.agent_steps = 0;
         self.agent_doc = self.turn_doc.clone();
         self.mixed = false;
@@ -1066,13 +1066,13 @@ impl Chat {
     /// is in front, for [`after_agent_call`](Self::after_agent_call).
     pub(crate) fn before_agent_call(&mut self, session: &figcraft_engine::Session) -> Option<usize> {
         self.check_agent_doc(session);
-        session.ds().ok().filter(|d| Some(d.uid) == self.document).map(|_| session.undo_depth().0)
+        session.ds().ok().filter(|d| Some(d.uid) == self.document).map(|_| session.total_undo_depth().0)
     }
 
     /// The agent's call ran: count its undo steps and keep the document as it left it.
     pub(crate) fn after_agent_call(&mut self, session: &figcraft_engine::Session, before: usize) {
         if session.ds().ok().is_some_and(|d| Some(d.uid) == self.document) {
-            self.agent_steps += session.undo_depth().0 as i64 - before as i64;
+            self.agent_steps += session.total_undo_depth().0 as i64 - before as i64;
         }
         self.agent_doc = doc_of(session, self.document);
     }
