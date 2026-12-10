@@ -1678,8 +1678,9 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             }
             let layers_generation = app.session.clipboard.layers_generation;
             let agent = p.get("agent").and_then(Value::as_str);
+            let agent_session = p.get("agentSession").and_then(Value::as_str);
             let selection_before = app.session.document_selection_revision();
-            let r = in_document(app, p, |s| s.execute_as(agent, cmd, &params).map_err(|e| e.to_string()));
+            let r = in_document(app, p, |s| s.execute_as_session(agent, agent_session, cmd, &params).map_err(|e| e.to_string()));
             // Like clicking a tab, explicitly selecting a file moves the presenter out of the foreground.
             if r.is_ok() && app.session.document_selection_revision() != selection_before {
                 crate::tabs::pause_present(app);
@@ -1704,7 +1705,10 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
         "document.inspect" => {
             let depth = p.get("depth").and_then(Value::as_u64).unwrap_or(8).min(64) as usize;
             let options = figcraft_engine::inspect::InspectOptions::parse(p)?;
-            in_document(app, p, |s| Ok(figcraft_engine::inspect::document_with_options(s, depth, b(p, "allPages"), &options)))
+            let agent_session = p.get("agentSession").and_then(Value::as_str);
+            in_document(app, p, |s| {
+                Ok(s.with_agent_context(agent_session, |s| figcraft_engine::inspect::document_with_options(s, depth, b(p, "allPages"), &options)))
+            })
         }
         "node.get" => {
             let id = p.get("id").and_then(figcraft_engine::params::id_of).ok_or("`id` required")?;
@@ -1736,13 +1740,28 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             }
             Ok(v)
         }
-        "ui.pointer" => pointer(app, p),
-        "ui.key" => ui_key(app, ctx, p),
+        "ui.pointer" => {
+            let saved = app.session.enter_agent_context(p.get("agentSession").and_then(Value::as_str));
+            let r = pointer(app, p);
+            app.session.leave_agent_context(saved);
+            r
+        }
+        "ui.key" => {
+            let saved = app.session.enter_agent_context(p.get("agentSession").and_then(Value::as_str));
+            let r = ui_key(app, ctx, p);
+            app.session.leave_agent_context(saved);
+            r
+        }
         "ui.input" => ui_input(app, ctx, p),
         "ui.type" => {
-            let text = p.get("text").and_then(Value::as_str).ok_or("`text` required")?;
-            figcraft_engine::textedit::insert(&mut app.session, text).map_err(|e| e.to_string())?;
-            Ok(json!({"ok": true}))
+            let saved = app.session.enter_agent_context(p.get("agentSession").and_then(Value::as_str));
+            let r = (|| {
+                let text = p.get("text").and_then(Value::as_str).ok_or("`text` required")?;
+                figcraft_engine::textedit::insert(&mut app.session, text).map_err(|e| e.to_string())?;
+                Ok(json!({"ok": true}))
+            })();
+            app.session.leave_agent_context(saved);
+            r
         }
         "ui.menu.invoke" => {
             let id = p.get("id").and_then(Value::as_str).ok_or("`id` required")?;
@@ -1774,7 +1793,10 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             if !ids.is_empty() {
                 params["ids"] = json!(ids);
             }
-            in_document(app, p, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
+            let agent_session = p.get("agentSession").and_then(Value::as_str);
+            in_document(app, p, |s| {
+                s.with_agent_context(agent_session, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
+            })
         }
         "app.quit" => {
             // With Keep unsaved files when quitting on, unsaved files are kept for the next start

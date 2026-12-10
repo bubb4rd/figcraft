@@ -63,19 +63,92 @@ impl Session {
         }
     }
 
+    /// Who is acting on the session right now: the human user, or an identified agent session.
+    pub fn current_actor(&self) -> crate::ActorId {
+        match (&self.agent_session, &self.agent) {
+            (Some(sid), _) if !sid.is_empty() => crate::ActorId::Agent(sid.clone()),
+            (_, Some(name)) => crate::ActorId::Agent(name.clone()),
+            _ => crate::ActorId::Human,
+        }
+    }
+
+    /// Saved human selection and page while an agent's isolated context is swapped in.
+    pub fn enter_agent_context(&mut self, session_id: Option<&str>) -> Option<(String, u64, Vec<NodeId>, NodeId)> {
+        let sid = session_id.filter(|s| !s.is_empty())?;
+        let ds = self.ds_mut().ok()?;
+        let uid = ds.uid;
+        let human_sel = std::mem::take(&mut ds.selection);
+        let human_page = ds.page;
+        ds.selection = ds.agent_selections.remove(sid).unwrap_or_default();
+        ds.clean_selection();
+        if let Some(p) = ds.agent_pages.get(sid).copied().filter(|p| ds.doc.pages.contains(p) && !ds.doc.is_divider(*p)) {
+            ds.page = p;
+        }
+        Some((sid.to_string(), uid, human_sel, human_page))
+    }
+
+    /// Save the agent's updated `(selection, page)` back to its isolated slot and restore the
+    /// human's selection and page (cleaning deleted nodes and active edit targets safely).
+    pub fn leave_agent_context(&mut self, saved: Option<(String, u64, Vec<NodeId>, NodeId)>) {
+        let Some((sid, uid, human_sel, human_page)) = saved else { return };
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        let agent_sel = std::mem::replace(&mut ds.selection, human_sel);
+        let restored_page =
+            if ds.doc.pages.contains(&human_page) && !ds.doc.is_divider(human_page) { human_page } else { ds.doc.first_page().unwrap_or(ds.page) };
+        let agent_page = std::mem::replace(&mut ds.page, restored_page);
+        ds.clean_selection();
+        if ds.text_edit.as_ref().is_some_and(|te| !ds.doc.contains(te.id)) {
+            ds.text_edit = None;
+        }
+        if ds.vector_edit.as_ref().is_some_and(|ve| !ds.doc.contains(ve.id)) {
+            ds.vector_edit = None;
+        }
+        // Cap stored agent contexts per document so disconnected clients cannot grow maps unboundedly.
+        if ds.agent_selections.len() >= 64 && !ds.agent_selections.contains_key(&sid) {
+            ds.agent_selections.clear();
+            ds.agent_pages.clear();
+        }
+        ds.agent_selections.insert(sid.clone(), agent_sel);
+        ds.agent_pages.insert(sid, agent_page);
+    }
+
+    /// Run `f` with `session_id`'s isolated `(selection, page)` swapped into the active document,
+    /// then save the agent's updated `(selection, page)` and restore the human's view and selection.
+    pub fn with_agent_context<T>(&mut self, session_id: Option<&str>, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.enter_agent_context(session_id);
+        let out = f(self);
+        self.leave_agent_context(saved);
+        out
+    }
+
     /// [`Session::execute`] for an AI agent named `agent` (the client's name; empty when it gave
     /// none), or for the user (`None`): the comments it makes are signed with the agent's name and
     /// marked as an agent's, and the app shows where it works ([`Session::agent_presence_at`]).
     pub fn execute_as(&mut self, agent: Option<&str>, id: &str, params: &Value) -> Result<Value> {
+        self.execute_as_session(agent, None, id, params)
+    }
+
+    /// [`Session::execute_as`] scoped to a distinct `session_id` (one per MCP connection): isolates
+    /// the agent's selection and active page from the user's canvas while recording presence and
+    /// applying follow mode against the user's actual view.
+    pub fn execute_as_session(&mut self, agent: Option<&str>, session_id: Option<&str>, id: &str, params: &Value) -> Result<Value> {
         // A view moved, or an agent gone, since the last command ends following it.
         self.agent_follow_check(web_time::Instant::now());
-        let was = std::mem::replace(&mut self.agent, agent.map(cmd::comment::agent_author));
-        let before = agent.and_then(|_| self.agent_before());
-        let r = self.execute(id, params);
+        let was_agent = std::mem::replace(&mut self.agent, agent.map(cmd::comment::agent_author));
+        let was_session = std::mem::replace(&mut self.agent_session, session_id.filter(|s| !s.is_empty()).map(str::to_string));
+        let r = self.with_agent_context(session_id, |s| {
+            let before = agent.and_then(|_| s.agent_before());
+            let r = s.execute(id, params);
+            if agent.is_some() {
+                s.note_agent_presence(before);
+            }
+            r
+        });
         if agent.is_some() {
-            self.note_agent(before);
+            self.agent_follow_apply();
         }
-        self.agent = was;
+        self.agent_session = was_session;
+        self.agent = was_agent;
         r
     }
 
@@ -145,8 +218,9 @@ impl Session {
                 crate::widgets::prune_timers(self);
                 // A command that selected something else or went elsewhere ends the way back.
                 self.drop_stale_return_point(tab_before);
-                // A save brought in from another app (`image.syncEdits`) is no command of the user's to repeat.
-                if spec.history && id != "edit.repeat" && id != "image.syncEdits" {
+                // A save brought in from another app (`image.syncEdits`) or an AI agent's call is
+                // not the user's last command to repeat with Cmd/Ctrl+D.
+                if spec.history && id != "edit.repeat" && id != "image.syncEdits" && self.agent.is_none() {
                     self.last_command = Some((id.to_string(), params.clone()));
                 }
                 // Imported bytes already live in the document, and a capture is only read: a

@@ -3,6 +3,15 @@ use super::{
     Arc, BTreeMap, BTreeSet, Deserialize, Document, NodeId, Serialize, cmd, components, file_access, guides, library, rotation_origin, vectoredit,
 };
 
+/// Who owns an undo step or isolated selection/page context inside a document.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ActorId {
+    #[default]
+    Human,
+    /// An attached or in-app agent session (distinct per MCP client instance).
+    Agent(String),
+}
+
 /// One undo step.
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -136,6 +145,12 @@ pub struct DocState {
     pub fit_selection_when_sized: bool,
     /// Emotes showing on the board or file, yours and others' in its live session (not saved).
     pub emotes: Vec<crate::board::EmoteBurst>,
+    /// Isolated per-agent selections (keyed by `agentSession`), so concurrent agents never hijack
+    /// the human's canvas selection or each other's.
+    pub agent_selections: BTreeMap<String, Vec<NodeId>>,
+    /// Isolated per-agent current page (keyed by `agentSession`), so an agent calling `page.select`
+    /// never switches the page the human is viewing.
+    pub agent_pages: BTreeMap<String, NodeId>,
 }
 
 /// A version shown on the canvas in place of the document: read-only until it's restored or the
@@ -208,6 +223,8 @@ impl DocState {
             fit_when_sized: true,
             fit_selection_when_sized: false,
             emotes: Vec::new(),
+            agent_selections: BTreeMap::new(),
+            agent_pages: BTreeMap::new(),
         };
         st.zoom_to_fit();
         st

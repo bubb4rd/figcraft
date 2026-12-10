@@ -174,9 +174,12 @@ fn dispatch_render(app: &mut FigApp, ctx: &Context, r: ControlRequest) {
     let ids: Vec<NodeId> =
         r.params.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
     let targets = if ids.is_empty() { json!({}) } else { json!({"ids": ids}) };
+    let agent_session = r.params.get("agentSession").and_then(Value::as_str);
     let snapshot = in_document(app, &r.params, |s| {
-        let ids = export_ids(s, &targets).map_err(|e| e.to_string())?;
-        Ok((Arc::clone(&s.ds().map_err(|e| e.to_string())?.doc), ids))
+        s.with_agent_context(agent_session, |s| {
+            let ids = export_ids(s, &targets).map_err(|e| e.to_string())?;
+            Ok((Arc::clone(&s.ds().map_err(|e| e.to_string())?.doc), ids))
+        })
     });
 
     let (doc, ids) = match snapshot {

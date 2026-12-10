@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use figcraft_engine::file_access::{Roots, confined};
 
@@ -100,24 +101,32 @@ pub struct Server {
     /// The client's name from `initialize` (`clientInfo.title`, else `.name`; empty until then):
     /// every command runs as this AI agent, so its comments are signed with it, not the user's name.
     agent: String,
+    /// Unique identifier for this MCP server instance so concurrent sessions of the same client
+    /// (e.g. two Claude Code windows) keep isolated selections, pages, presence and undo stacks.
+    agent_session: String,
     /// The document uid this MCP session is sticky-bound to (set by `open_file`, `file.new`,
     /// `doc.switch`, etc.): omitted `document` arguments on document-scoped tools default here
     /// instead of drifting to whatever tab is currently in front.
     bound_document: Option<Value>,
 }
 
-/// The backend as the MCP client's AI agent: `engine.execute` carries its name (`agent`).
+/// The backend as the MCP client's AI agent: `engine.execute` carries its name (`agent`), and
+/// document/canvas methods carry its unique `agentSession` for selection, page and undo isolation.
 struct AsAgent<'a> {
     inner: &'a mut dyn Backend,
     agent: &'a str,
+    agent_session: &'a str,
 }
 
 impl Backend for AsAgent<'_> {
     fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
-        if method == "engine.execute"
-            && let Some(p) = params.as_object_mut()
-        {
-            p.insert("agent".into(), json!(self.agent));
+        if let Some(p) = params.as_object_mut() {
+            if method == "engine.execute" {
+                p.insert("agent".into(), json!(self.agent));
+            }
+            if matches!(method, "engine.execute" | "document.inspect" | "node.get" | "ui.render" | "ui.key" | "ui.pointer" | "ui.type") {
+                p.insert("agentSession".into(), json!(self.agent_session));
+            }
         }
         self.inner.call(method, params)
     }
@@ -168,7 +177,10 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend, initialized: false, roots: None, agent: String::new(), bound_document: None }
+        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+        let agent_session = format!("mcp-{}-{n}", std::process::id());
+        Self { backend, initialized: false, roots: None, agent: String::new(), agent_session, bound_document: None }
     }
 
     /// Confine the files every request reads and writes to `roots` (see
@@ -302,7 +314,7 @@ impl Server {
 
     /// The backend, acting as the client's agent.
     fn as_agent(&mut self) -> AsAgent<'_> {
-        AsAgent { inner: self.backend.as_mut(), agent: &self.agent }
+        AsAgent { inner: self.backend.as_mut(), agent: &self.agent, agent_session: &self.agent_session }
     }
 
     /// Inject the session's sticky `bound_document` into document-scoped calls that omitted

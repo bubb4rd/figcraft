@@ -645,7 +645,7 @@ const AVATAR_STEP: f32 = 20.0;
 /// How wide an `area` [`people_bar`] needs for you, `others` more people, the agent while it is
 /// at work and the people menu's chevron.
 pub fn people_width(app: &FigApp, ctx: &egui::Context, others: usize) -> f32 {
-    let avatars = others + usize::from(agent::shown(app, ctx).is_some());
+    let avatars = others + agent::shown_all(app, ctx).len();
     // Yours 2 in, a step to each next one, the chevron (16 wide) 10 past the last; 2 to spare.
     2.0 * AVATAR_R + 22.0 + AVATAR_STEP * avatars as f32
 }
@@ -669,9 +669,9 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
     let (in_session, spotlighting) = (live.status == Status::Live, live.spotlighting);
     let can_remove = figcraft_engine::live::can_remove_people(&app.session);
     let mut remove = None;
-    let agent = agent::shown(app, ui.ctx()).map(|p| p.name.clone());
-    // Room for the avatars after yours (and the agent's) and the chevron.
-    let fit = (((area.width() - 2.0 * R - 18.0 - STEP * f32::from(u8::from(agent.is_some()))) / STEP).floor() as usize).max(1);
+    let agents: Vec<(String, String)> = agent::shown_all(app, ui.ctx()).into_iter().map(|p| (p.key.clone(), p.name.clone())).collect();
+    // Room for the avatars after yours (and the active agents') and the chevron.
+    let fit = (((area.width() - 2.0 * R - 18.0 - STEP * agents.len() as f32) / STEP).floor() as usize).max(1);
     let (show, more) = if peers.len() > fit { (fit - 1, peers.len() - (fit - 1)) } else { (peers.len(), 0) };
     let mut x = area.min.x + R + 2.0;
     let ring = |ui: &Ui, c: Pos2| ui.painter().circle_stroke(c, R + 1.0, Stroke::new(2.0, t.panel));
@@ -724,9 +724,11 @@ pub fn people_bar(app: &mut FigApp, ui: &mut Ui, area: Rect) {
         ui.painter().text(c, Align2::CENTER_CENTER, format!("+{more}"), semibold(10.0), t.text);
     }
     let mut follow_agent = false;
-    if let Some(name) = &agent {
+    for (idx, (key, name)) in agents.iter().enumerate() {
         x += STEP;
-        follow_agent = agent::avatar(ui, pos2(x, cy), R, name, app.session.agent_following());
+        if agent::avatar(ui, pos2(x, cy), R, key, name, agent::color_for(idx), app.session.agent_following()) {
+            follow_agent = true;
+        }
     }
     let chev = Rect::from_center_size(pos2(x + R + 10.0, cy), vec2(16.0, 24.0));
     let cresp = ui.interact(chev, ui.scope_id().with("live_people"), Sense::click());

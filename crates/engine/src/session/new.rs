@@ -38,7 +38,9 @@ impl Session {
             pending_events: Vec::new(),
             save_gates: Vec::new(),
             agent: None,
+            agent_session: None,
             agent_presence: None,
+            agent_presences: std::collections::BTreeMap::new(),
             return_point: None,
             agent_follow: None,
         }

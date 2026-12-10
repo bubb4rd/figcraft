@@ -260,3 +260,43 @@ fn choosing_another_file_ends_following_and_a_routed_request_does_not() {
     assert!(s.agent_follow_check(web_time::Instant::now()));
     assert!(!s.agent_following());
 }
+
+#[test]
+fn agent_sessions_isolate_selection_page_last_command_and_keep_distinct_presence() {
+    let mut s = Session::new();
+    let page1 = s.page().unwrap();
+    let page2 = id(&s.execute("page.add", &json!({"name": "Page 2"})).unwrap());
+    s.execute("page.select", &json!({"id": page1})).unwrap();
+
+    // Human creates and selects a rectangle on page 1.
+    let human_rect = rect(&mut s, None, 0);
+    assert_eq!(s.selection(), vec![human_rect]);
+    let human_last_cmd = s.last_command.clone();
+
+    // Agent A switches to page 2 and creates a layer there: human stays on page 1 with human_rect selected.
+    s.execute_as_session(Some("Claude"), Some("sess-a"), "page.select", &json!({"id": page2})).unwrap();
+    let a_rect = id(&s
+        .execute_as_session(Some("Claude"), Some("sess-a"), "shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30}))
+        .unwrap());
+    assert_eq!(s.page().unwrap(), page1, "agent page switch must not yank the human's page");
+    assert_eq!(s.selection(), vec![human_rect], "agent creation must not hijack the human's selection");
+    assert_eq!(s.last_command, human_last_cmd, "agent edit must not overwrite human Cmd+D repeat");
+    assert_eq!(s.doc().unwrap().page_of(a_rect), Some(page2), "agent layer landed on agent's isolated page");
+
+    // Agent B (same display name "Claude", different session id) works on page 1 without touching Agent A or human.
+    let b_rect = id(&s
+        .execute_as_session(Some("Claude"), Some("sess-b"), "shape.rectangle", &json!({"x": 80, "y": 10, "width": 30, "height": 30}))
+        .unwrap());
+    assert_eq!(s.selection(), vec![human_rect]);
+    assert_eq!(s.doc().unwrap().page_of(b_rect), Some(page1));
+
+    // Both concurrent sessions appear in `agent_presences_at`.
+    let active = s.agent_presences_at(web_time::Instant::now());
+    assert_eq!(active.len(), 2, "both concurrent agent sessions should show simultaneously");
+    assert!(active.iter().any(|p| p.key == "sess-a" && p.layers == vec![a_rect]));
+    assert!(active.iter().any(|p| p.key == "sess-b" && p.layers == vec![b_rect]));
+
+    // If an agent deletes the human's selected node, the restored human selection is cleaned safely.
+    s.execute_as_session(Some("Claude"), Some("sess-b"), "edit.delete", &json!({"ids": [human_rect]})).unwrap();
+    assert!(s.selection().is_empty(), "deleted node must be pruned from human selection");
+}

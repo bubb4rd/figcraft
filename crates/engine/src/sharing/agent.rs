@@ -28,6 +28,8 @@ pub const MAX_LAYERS: usize = 500;
 /// An attached AI agent at work.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentPresence {
+    /// Distinct key for this agent session (session id when provided, else display name).
+    pub key: String,
     /// As its comments are signed ("Claude (agent)").
     pub name: String,
     /// The file it last worked in (`DocState::uid`).
@@ -91,26 +93,41 @@ impl Session {
         self.ds().ok().map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.page))
     }
 
-    /// The running command is the agent's: it is at work, on what it just edited or selected
-    /// (else on what it worked on before in the same file). A command that ended on another page
-    /// (a batch that edits and then goes elsewhere) works where it went: only the layers it
-    /// touched on that page count, and nothing from the page it left.
-    pub(crate) fn note_agent(&mut self, before: Option<Before>) {
+    /// Record the running agent's presence without moving the view yet (called before restoring
+    /// the human's page/selection context; [`Session::agent_follow_apply`] runs right after).
+    pub(crate) fn note_agent_presence(&mut self, before: Option<Before>) {
         let (Some(name), Ok(ds)) = (self.agent.clone(), self.ds()) else { return };
+        let key = self.agent_session.clone().unwrap_or_else(|| name.clone());
         let (uid, page) = (ds.uid, ds.page);
         let before = before.filter(|b| b.0 == uid);
         let moved = before.as_ref().is_some_and(|b| b.3 != page);
-        let now = before.and_then(|(_, doc, sel, _)| touched(&doc, &ds.doc, &sel, &ds.selection));
-        let now = if moved { Some(now.unwrap_or_default().into_iter().filter(|n| ds.doc.page_of(*n) == Some(page)).collect()) } else { now };
-        let kept = self.agent_presence.take().filter(|p| p.doc == uid && p.name == name && !moved).map(|p| p.layers);
-        let layers = now.or(kept).unwrap_or_default();
-        self.agent_presence = Some(AgentPresence { name, doc: uid, layers, page, at: Instant::now() });
-        self.agent_follow_apply();
+        let now_layers = before.and_then(|(_, doc, sel, _)| touched(&doc, &ds.doc, &sel, &ds.selection));
+        let now_layers = if moved { Some(now_layers.unwrap_or_default().into_iter().filter(|n| ds.doc.page_of(*n) == Some(page)).collect()) } else { now_layers };
+        let kept = self
+            .agent_presences
+            .get(&key)
+            .or(self.agent_presence.as_ref())
+            .filter(|p| p.doc == uid && p.key == key && !moved)
+            .map(|p| p.layers.clone());
+        let layers = now_layers.or(kept).unwrap_or_default();
+        let at = Instant::now();
+        let presence = AgentPresence { key: key.clone(), name, doc: uid, layers, page, at };
+        self.agent_presences.retain(|_, p| !p.left(at).is_zero());
+        self.agent_presences.insert(key, presence.clone());
+        self.agent_presence = Some(presence);
     }
 
     /// The agent at work at `now`, if one ran a command less than [`LINGER`] before.
     pub fn agent_presence_at(&self, now: Instant) -> Option<&AgentPresence> {
         self.agent_presence.as_ref().filter(|p| !p.left(now).is_zero())
+    }
+
+    /// Every attached AI agent active at `now` (ordered by session key).
+    pub fn agent_presences_at(&self, now: Instant) -> Vec<&AgentPresence> {
+        if self.agent_presences.is_empty() {
+            return self.agent_presence_at(now).into_iter().collect();
+        }
+        self.agent_presences.values().filter(|p| !p.left(now).is_zero()).collect()
     }
 
     /// The agent at work at `now` in the file in front.

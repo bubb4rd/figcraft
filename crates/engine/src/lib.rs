@@ -128,7 +128,7 @@ mod session;
 mod view_state;
 
 pub use derived::{changed_nodes, normalize};
-pub use doc_state::{DocState, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
+pub use doc_state::{ActorId, DocState, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
 pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
@@ -196,8 +196,13 @@ pub struct Session {
     /// The AI agent the running command is for ([`Session::execute_as`]), as comments are signed
     /// (`"Claude (agent)"`); `None` for the user.
     pub agent: Option<String>,
-    /// Where an attached AI agent last worked ([`Session::agent_presence_at`]): display only.
+    /// The unique session identifier of the AI agent running now (distinct per MCP client
+    /// instance); `None` for the user or callers that didn't pass one.
+    pub agent_session: Option<String>,
+    /// Where the most recently active attached AI agent last worked ([`Session::agent_presence_at`]).
     pub agent_presence: Option<agent::AgentPresence>,
+    /// All active attached AI agents by session key ([`Session::agent_presences_at`]): display only.
+    pub agent_presences: std::collections::BTreeMap<String, agent::AgentPresence>,
     /// The instance "Go to main component" came from, while the main it went to is still the
     /// selection there (`component.returnToInstance`).
     pub(crate) return_point: Option<cmd::component::ReturnPoint>,
