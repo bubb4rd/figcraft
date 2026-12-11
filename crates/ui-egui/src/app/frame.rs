@@ -422,6 +422,13 @@ impl FigApp {
     /// window, or another OS window from inside its viewport).
     pub(crate) fn draw_toast(ctx: &egui::Context, msg: String) {
         let screen = ctx.content_rect();
+        let t = theme::Tokens::get(ctx);
+        let (kind, title, detail) = classify_toast(&msg);
+        let tint = match kind {
+            ToastKind::Error => t.warning,
+            ToastKind::Success => t.success,
+            ToastKind::Info => t.accent_text,
+        };
         egui::Area::new(egui::Id::unique("toast"))
             .fixed_pos(egui::pos2(screen.center().x, screen.max.y - 96.0))
             .pivot(egui::Align2::CENTER_BOTTOM)
@@ -429,14 +436,126 @@ impl FigApp {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(0x1E, 0x1E, 0x1E))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(18)))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 12))
                     .show(ui, |ui| {
+                        const ICON: f32 = 18.0;
+                        const GAP: f32 = 10.0;
+                        const LINE_GAP: f32 = 2.0;
                         // Wrapped at a readable width (the area alone would wrap at a sliver).
                         let width = (screen.width() - 64.0).clamp(120.0, 480.0);
-                        let galley = ui.painter().layout(msg, theme::regular(12.0), egui::Color32::WHITE, width);
-                        ui.label(galley);
+                        let text_width = width - ICON - GAP;
+                        let head = ui.painter().layout(title, theme::semibold(13.0), egui::Color32::WHITE, text_width);
+                        let body =
+                            detail.map(|d| ui.painter().layout(d, theme::regular(12.0), egui::Color32::from_rgb(0xA8, 0xA8, 0xB0), text_width));
+                        // Measured first, so the icon and the text block share one centre line.
+                        let mut text = head.size();
+                        if let Some(body) = &body {
+                            text = egui::vec2(text.x.max(body.size().x), text.y + LINE_GAP + body.size().y);
+                        }
+                        let (row, _) = ui.allocate_exact_size(egui::vec2(ICON + GAP + text.x, text.y.max(ICON)), egui::Sense::hover());
+                        let icon = egui::Rect::from_center_size(egui::pos2(row.min.x + ICON / 2.0, row.center().y), egui::Vec2::splat(ICON));
+                        paint_toast_icon(ui.painter(), icon, kind, tint);
+                        let mut at = egui::pos2(row.min.x + ICON + GAP, row.center().y - text.y / 2.0);
+                        for galley in std::iter::once(head).chain(body) {
+                            let size = galley.size();
+                            ui.put(egui::Rect::from_min_size(at, size), egui::Label::new(galley));
+                            at.y += size.y + LINE_GAP;
+                        }
                     });
             });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ToastKind {
+    Error,
+    Success,
+    Info,
+}
+
+/// Split a message into its kind, a short title and an optional description. Messages stay plain
+/// strings everywhere else; this only decides how one looks.
+fn classify_toast(msg: &str) -> (ToastKind, String, Option<String>) {
+    let msg = msg.trim();
+    let lower = msg.to_lowercase();
+    // "command `x` is not available right now: why" reads as an unavailable action.
+    if lower.starts_with("command `") && lower.contains("not available") {
+        let detail = msg.split_once(": ").map(|(_, d)| capitalize(d.trim()));
+        return (ToastKind::Error, i18n::tr("Action unavailable").to_string(), detail);
+    }
+    let is_error =
+        ["couldn't", "could not", "can't", "cannot", "weren't", "wasn't", "failed", "error", "not available", "unable", "isn't available", "didn't"]
+            .iter()
+            .any(|w| lower.contains(w));
+    if is_error {
+        // "Couldn't save: why" keeps the head as the title and the rest as the description.
+        if let Some((head, rest)) = msg.split_once(": ")
+            && head.chars().count() <= 60
+            && !rest.trim().is_empty()
+        {
+            return (ToastKind::Error, head.trim().to_string(), Some(capitalize(rest.trim())));
+        }
+        if msg.chars().count() <= 60 {
+            return (ToastKind::Error, msg.to_string(), None);
+        }
+        return (ToastKind::Error, i18n::tr("Something went wrong").to_string(), Some(msg.to_string()));
+    }
+    let success = ["saved", "copied", "link copied", "done"].iter().any(|w| lower.starts_with(w));
+    (if success { ToastKind::Success } else { ToastKind::Info }, msg.to_string(), None)
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// A warning triangle for errors, a check badge for success, an "i" disc otherwise.
+fn paint_toast_icon(p: &egui::Painter, r: egui::Rect, kind: ToastKind, tint: egui::Color32) {
+    let c = r.center();
+    let ink = egui::Color32::from_rgb(0x1E, 0x1E, 0x1E);
+    // Drawn on an 18-point grid and scaled to `r`.
+    let k = r.width() / 18.0;
+    let at = |x: f32, y: f32| c + egui::vec2(x, y) * k;
+    match kind {
+        ToastKind::Error => {
+            let pts = vec![at(0.0, -7.0), at(8.0, 7.0), at(-8.0, 7.0)];
+            p.add(egui::Shape::convex_polygon(pts, tint, egui::Stroke::new(1.5 * k, tint)));
+            p.line_segment([at(0.0, -2.0), at(0.0, 2.0)], egui::Stroke::new(1.6 * k, ink));
+            p.circle_filled(at(0.0, 4.5), 1.0 * k, ink);
+        }
+        ToastKind::Success => {
+            p.circle_filled(c, 8.5 * k, tint);
+            let s = egui::Stroke::new(1.7 * k, ink);
+            p.line_segment([at(-4.0, 0.0), at(-1.0, 3.0)], s);
+            p.line_segment([at(-1.0, 3.0), at(4.0, -3.0)], s);
+        }
+        ToastKind::Info => {
+            p.circle_filled(c, 8.5 * k, tint);
+            p.circle_filled(at(0.0, -3.5), 1.2 * k, ink);
+            p.line_segment([at(0.0, -0.8), at(0.0, 4.2)], egui::Stroke::new(1.7 * k, ink));
+        }
+    }
+}
+
+#[cfg(test)]
+mod toast_style_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_command_splits_into_title_and_reason() {
+        let (kind, title, detail) = classify_toast("command `edit.pasteReplace` is not available right now: layers can't be added");
+        assert_eq!(kind, ToastKind::Error);
+        assert!(!title.contains('`'));
+        assert!(detail.is_some_and(|d| d.starts_with("Layers")));
+    }
+
+    #[test]
+    fn plain_confirmations_are_not_errors() {
+        assert_ne!(classify_toast("Saved").0, ToastKind::Error);
     }
 }
