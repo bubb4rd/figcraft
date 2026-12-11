@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use super::actions::texture_scale;
 use super::layout::{Layout, Place, hotspots};
-use super::transition::{smart_interpolate, transition_frames};
+use super::transition::{SmartPlan, SpriteSpec, transition_frames};
 use super::{
-    ACCENT, Color32, CornerRadius, FLASH_SECS, NodeId, OverlayState, Pos2, Presenter, Rect, Stroke, StrokeKind, Transition, Vec2, pos2, vec2,
+    ACCENT, Anim, Color32, CornerRadius, FLASH_SECS, NodeId, OverlayState, Point, Pos2, Presenter, Rect, Stroke, StrokeKind, Transition, Vec2, pos2,
+    vec2,
 };
 
 pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, l: &Layout, now: f64) {
@@ -140,69 +143,338 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
     }
 }
 
+/// Cached state for a Smart Animate transition in progress (built once per transition and dropped
+/// when the transition finishes).
+pub(super) struct SmartCache {
+    rev: u64,
+    to_frame: NodeId,
+    plan: SmartPlan,
+    /// Step 2 (Tier 1): pre-rendered static base + rigid GPU layer sprites.
+    sprites: Option<SpriteCache>,
+    /// Step 1 (Tier 2): retained dirty-rect renderer and its uploaded texture.
+    retained: figcraft_render::Retained,
+    retained_tex: Option<egui::TextureHandle>,
+    /// Once a full retained frame exceeds the frame budget, stay on the adaptive-resolution
+    /// fallback until the transition ends so it does not flicker between sharp and soft.
+    adaptive: bool,
+}
+
+struct SpriteCache {
+    px_bits: u64,
+    fonts: u64,
+    base_tex: egui::TextureHandle,
+    base_bounds: figcraft_geom::Rect,
+    items: Vec<SpriteItem>,
+}
+
+struct SpriteItem {
+    spec: SpriteSpec,
+    tex: egui::TextureHandle,
+    origin: (f64, f64),
+    scale: f64,
+}
+
+/// Tests: counts which rendering tier Smart Animate used across frames.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SmartStats {
+    pub(super) sprite_builds: usize,
+    pub(super) sprite_frames: usize,
+    pub(super) retained_full: usize,
+    pub(super) retained_partial: usize,
+    pub(super) retained_reused: usize,
+    pub(super) adaptive_frames: usize,
+}
+
+struct SmartCtx<'a> {
+    painter: &'a egui::Painter,
+    ctx: &'a egui::Context,
+    layout: &'a Layout,
+    px: f64,
+    ppp: f64,
+    live: figcraft_render::Live,
+    e: f64,
+}
+
 /// One frame of a Smart Animate at eased progress `e`, drawn from both screens; whether it drew.
-/// A frame that renders slowly lowers the next ones' resolution, and the transition's clock starts
-/// once its first frame is ready.
+///
+/// Chooses the sharpest path that stays within the frame budget:
+/// 1. GPU layer sprites (base + rigid sprites rendered once at native scale, composited per frame).
+/// 2. Retained dirty-rect patching (only changed layer areas re-rasterised and uploaded).
+/// 3. Adaptive-resolution full-frame fallback (when a full redraw exceeds [`ANIM_FRAME_MS`]).
 fn smart_frame(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, l: &Layout, e: f64, now: f64) -> bool {
-    let Some(a) = &p.anim else { return false };
-    let px = l.scale * f64::from(ctx.pixels_per_point());
+    let Some(mut anim) = p.anim.take() else { return false };
+    let drawn = run_smart(p, &mut anim, painter, ctx, l, e, now);
+    p.anim = Some(anim);
+    drawn
+}
+
+fn run_smart(p: &mut Presenter, anim: &mut Anim, painter: &egui::Painter, ctx: &egui::Context, l: &Layout, e: f64, now: f64) -> bool {
+    let ppp = f64::from(ctx.pixels_per_point());
+    let px = l.scale * ppp;
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
-    let tmp = smart_interpolate(&a.from_doc, a.from_frame, &l.disp, p.current, e);
-    let bounds = figcraft_render::export_bounds(&tmp, p.current);
-    // Both screens' layers are rendered every frame: at the full device resolution a heavy pair
-    // takes long enough that a quick motion (a spring settles most of its travel in a fraction of a
-    // second) would show only a frame or two of it. The in-between frames come at the resolution
-    // that renders in time; the screen it lands on is drawn sharp.
-    let detail = p.anim_detail;
-    // Its code shaders play on through the transition, as on the screen it lands on.
-    let (live, _) = p.frame_clock(ctx, &tmp, p.current, now);
-    let mut drawn = false;
-    if let Some(b) = bounds
-        && let Some(pix) = figcraft_render::render_node_at(&tmp, p.current, texture_scale(ctx, b, px) * detail, live)
-    {
-        let img = crate::render_worker::screen_image(&pix, tmp.color_profile);
-        #[cfg(test)]
-        p.uploaded.push((None, img.clone()));
-        let tex = match &mut p.anim_tex {
-            Some(t) => {
-                t.set(img, egui::TextureOptions::LINEAR);
-                t.clone()
-            }
-            None => {
-                let t = ctx.load_texture("present-anim", img, egui::TextureOptions::LINEAR);
-                p.anim_tex = Some(t.clone());
-                t
-            }
-        };
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        painter.with_clip_rect(l.screen).image(tex.id(), l.place.rect(b), uv, Color32::WHITE);
-        drawn = true;
+
+    let rebuild = anim.smart.as_ref().is_none_or(|c| c.rev != p.rev || c.to_frame != p.current);
+    if rebuild {
+        let plan = SmartPlan::new(&anim.from_doc, anim.from_frame, &l.disp, p.current);
+        anim.smart = Some(Box::new(SmartCache {
+            rev: p.rev,
+            to_frame: p.current,
+            plan,
+            sprites: None,
+            retained: figcraft_render::Retained::default(),
+            retained_tex: None,
+            adaptive: false,
+        }));
     }
+    let Some(cache) = anim.smart.as_deref_mut() else { return false };
+
+    // Animated GIFs and code shaders play on through the transition, as on the screen it lands on.
+    let (live, clock) = p.frame_clock(ctx, &cache.plan.base, p.current, now);
+    // When nothing on the frame reads time or pointer, pass a constant `Live` so `Retained` does
+    // not invalidate its cached pixels on every tick.
+    let live = if clock.is_some() { live } else { figcraft_render::Live::default() };
+    let sc = SmartCtx { painter, ctx, layout: l, px, ppp, live, e };
+
+    #[cfg(test)]
+    let forced_cost = p.anim_cost.is_some();
+    #[cfg(not(test))]
+    let forced_cost = false;
+
+    let mut drawn = false;
+    let mut used_adaptive = false;
+    let mut retained_full_after_first = false;
+
+    // Tier 1 (Step 2): GPU layer sprites (0 CPU rasterisation after frame 0).
+    if !forced_cost && !cache.adaptive && clock.is_none() && cache.plan.sprites.is_some() {
+        let built_now = draw_sprites(cache, p.current, &sc);
+        if let Some(built) = built_now {
+            drawn = true;
+            #[cfg(test)]
+            {
+                if built {
+                    p.smart_stats.sprite_builds += 1;
+                }
+                p.smart_stats.sprite_frames += 1;
+            }
+            let _ = built;
+        }
+    }
+
+    // Tier 2 (Step 1): retained dirty-rect patching at native resolution.
+    if !drawn
+        && !forced_cost
+        && !cache.adaptive
+        && let Some(work) = draw_retained(cache, p.current, &sc)
+    {
+        drawn = true;
+        #[cfg(test)]
+        match work {
+            figcraft_render::Work::Reused => p.smart_stats.retained_reused += 1,
+            figcraft_render::Work::Partial { .. } => p.smart_stats.retained_partial += 1,
+            figcraft_render::Work::Full => p.smart_stats.retained_full += 1,
+        }
+        if anim.shown && work == figcraft_render::Work::Full {
+            retained_full_after_first = true;
+        }
+    }
+
+    // Tier 3: adaptive-resolution full-frame fallback.
+    let detail = p.anim_detail;
+    if !drawn {
+        used_adaptive = true;
+        drawn = draw_adaptive(p, cache, &sc, detail);
+        #[cfg(test)]
+        if drawn {
+            p.smart_stats.adaptive_frames += 1;
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     let ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
     #[cfg(target_arch = "wasm32")]
     let ms: Option<f64> = None;
     #[cfg(test)]
     let ms = p.anim_cost.map(|cost| cost(detail)).or(ms);
+
     if let Some(ms) = ms {
         p.render_ms = ms;
-        p.anim_detail = next_anim_detail(detail, ms);
+        if used_adaptive {
+            p.anim_detail = next_anim_detail(detail, ms);
+        } else if retained_full_after_first && ms > ANIM_FRAME_MS {
+            cache.adaptive = true;
+            p.anim_detail = next_anim_detail(1.0, ms);
+        }
     }
+
     // The transition starts once its first frame is ready: the time that frame took (with the work
     // of the click that started it) would otherwise be cut from the start of the motion, where a
     // spring moves fastest. A drag sets its own progress.
-    if let Some(a) = p.anim.as_mut()
-        && !a.shown
-    {
-        a.shown = true;
-        if a.follow.is_none()
+    if !anim.shown {
+        anim.shown = true;
+        if anim.follow.is_none()
             && let Some(ms) = ms
         {
-            a.start = now + ms / 1000.0;
+            anim.start = now + ms / 1000.0;
         }
     }
     drawn
+}
+
+/// Build (if needed) and draw the GPU sprite tier; returns `Some(built_this_frame)` on success.
+fn draw_sprites(cache: &mut SmartCache, current: NodeId, sc: &SmartCtx<'_>) -> Option<bool> {
+    let specs = cache.plan.sprites.as_deref()?;
+    let fonts = figcraft_text::layout_generation();
+    let px_bits = sc.px.to_bits();
+    let mut built = false;
+    let valid = cache.sprites.as_ref().is_some_and(|s| s.px_bits == px_bits && s.fonts == fonts);
+    if !valid {
+        cache.sprites = Some(build_sprites(&cache.plan, specs, current, sc, fonts)?);
+        built = true;
+    }
+    let sprites = cache.sprites.as_ref()?;
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let base_rect = sc.layout.place.rect(sprites.base_bounds);
+    let shift = to_pixel(base_rect.min, sc.ppp);
+    let whole = sized(base_rect.translate(shift), &sprites.base_tex, sc.ppp);
+    sc.painter.with_clip_rect(sc.layout.screen).image(sprites.base_tex.id(), whole, uv, Color32::WHITE);
+
+    for item in &sprites.items {
+        let (delta, alpha) = item.spec.eval(cache.plan.tw, cache.plan.tw_inv, sc.e);
+        if alpha <= 1e-4 {
+            continue;
+        }
+        let [tw_px, th_px] = item.tex.size();
+        if tw_px == 0 || th_px == 0 {
+            continue;
+        }
+        let (x0, y0) = item.origin;
+        let (x1, y1) = (x0 + tw_px as f64 / item.scale, y0 + th_px as f64 / item.scale);
+        let corners = [Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)];
+        let uvs = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)];
+        let tint = Color32::WHITE.gamma_multiply(alpha);
+        let mut mesh = egui::Mesh::with_texture(item.tex.id());
+        for (c, uv_pt) in corners.into_iter().zip(uvs) {
+            let p = delta * c;
+            let pos = sc.layout.place.pt(p.x, p.y) + shift;
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv: uv_pt, color: tint });
+        }
+        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        let clip = item.spec.clip_page.map_or(sc.layout.screen, |c| sc.layout.screen.intersect(sc.layout.place.rect(c).translate(shift)));
+        if clip.is_positive() {
+            sc.painter.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+        }
+    }
+    Some(built)
+}
+
+fn build_sprites(plan: &SmartPlan, specs: &[SpriteSpec], current: NodeId, sc: &SmartCtx<'_>, fonts: u64) -> Option<SpriteCache> {
+    let page = plan.base.page_of(current)?;
+    let base_bounds = figcraft_render::export_bounds(&plan.base, current)?;
+    let base_scale = texture_scale(sc.ctx, base_bounds, sc.px);
+    let (bw, bh) = figcraft_render::area_pixels(base_bounds, base_scale);
+    let view = figcraft_render::View { origin: (base_bounds.x0, base_bounds.y0), scale: base_scale, width: bw as u32, height: bh as u32 };
+    let skip: Vec<NodeId> = specs.iter().map(|s| s.id).collect();
+    let opts = figcraft_render::Options { background: None, solo: Some(current), skip, live: sc.live, ..figcraft_render::Options::default() };
+    let base_pix = figcraft_render::render_view(&plan.base, page, &view, &opts)?;
+    let base_img = crate::render_worker::screen_image(&base_pix, plan.base.color_profile);
+    let base_tex = sc.ctx.load_texture("present-anim-base", base_img, egui::TextureOptions::LINEAR);
+
+    let mut items = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let mut sprite_doc = plan.base.clone();
+        if let Some(m) = sprite_doc.node_mut(spec.id) {
+            m.opacity = 1.0;
+        }
+        let sb = figcraft_render::export_bounds(&sprite_doc, spec.id)?;
+        let s_scale = texture_scale(sc.ctx, sb, base_scale * spec.scale_boost);
+        let pix = figcraft_render::render_node_at(&sprite_doc, spec.id, s_scale, sc.live)?;
+        let img = crate::render_worker::screen_image(&pix, sprite_doc.color_profile);
+        let tex = sc.ctx.load_texture(format!("present-anim-sprite-{idx}"), img, egui::TextureOptions::LINEAR);
+        items.push(SpriteItem { spec: *spec, tex, origin: (sb.x0, sb.y0), scale: s_scale });
+    }
+    Some(SpriteCache { px_bits: sc.px.to_bits(), fonts, base_tex, base_bounds, items })
+}
+
+/// Render and draw through the retained dirty-rect renderer; returns the work done on success.
+fn draw_retained(cache: &mut SmartCache, current: NodeId, sc: &SmartCtx<'_>) -> Option<figcraft_render::Work> {
+    let tmp = Arc::new(cache.plan.eval(sc.e));
+    let page = tmp.page_of(current)?;
+    let bounds = figcraft_render::export_bounds(&tmp, current)?;
+    let scale = texture_scale(sc.ctx, bounds, sc.px);
+    let (w, h) = figcraft_render::area_pixels(bounds, scale);
+    let view = figcraft_render::View { origin: (bounds.x0, bounds.y0), scale, width: w as u32, height: h as u32 };
+    let opts = figcraft_render::Options { background: None, solo: Some(current), live: sc.live, ..figcraft_render::Options::default() };
+    let (snapped, _, work) = cache.retained.render(&tmp, page, &view, &opts)?;
+    let pix = cache.retained.image()?;
+    let size = [pix.width() as usize, pix.height() as usize];
+    let profile = tmp.color_profile;
+
+    let same_size = cache.retained_tex.as_ref().is_some_and(|t| t.size() == size);
+    let uploaded_partial = if same_size && work == figcraft_render::Work::Reused {
+        true
+    } else if same_size
+        && matches!(work, figcraft_render::Work::Partial { .. })
+        && let Some(areas) = cache.retained.patched()
+        && let Some(patches) = crate::render_worker::screen_patches(pix, areas, profile)
+        && let Some(t) = cache.retained_tex.as_mut()
+    {
+        for (at, part) in patches {
+            t.set_partial(at, part, egui::TextureOptions::LINEAR);
+        }
+        true
+    } else {
+        false
+    };
+
+    if !uploaded_partial {
+        let img = crate::render_worker::screen_image(pix, profile);
+        match &mut cache.retained_tex {
+            Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+            None => cache.retained_tex = Some(sc.ctx.load_texture("present-anim-retained", img, egui::TextureOptions::LINEAR)),
+        }
+    }
+
+    let tex = cache.retained_tex.as_ref()?;
+    let sb = figcraft_geom::Rect::new(
+        snapped.origin.0,
+        snapped.origin.1,
+        snapped.origin.0 + f64::from(snapped.width) / snapped.scale,
+        snapped.origin.1 + f64::from(snapped.height) / snapped.scale,
+    );
+    let r = sc.layout.place.rect(sb);
+    let shift = to_pixel(r.min, sc.ppp);
+    let r = sized(r.translate(shift), tex, sc.ppp);
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    sc.painter.with_clip_rect(sc.layout.screen).image(tex.id(), r, uv, Color32::WHITE);
+    Some(work)
+}
+
+/// Full-frame adaptive-resolution fallback (used when full redraws exceed [`ANIM_FRAME_MS`]).
+fn draw_adaptive(p: &mut Presenter, cache: &SmartCache, sc: &SmartCtx<'_>, detail: f64) -> bool {
+    let tmp = cache.plan.eval(sc.e);
+    let Some(b) = figcraft_render::export_bounds(&tmp, p.current) else { return false };
+    let Some(pix) = figcraft_render::render_node_at(&tmp, p.current, texture_scale(sc.ctx, b, sc.px) * detail, sc.live) else {
+        return false;
+    };
+    let img = crate::render_worker::screen_image(&pix, tmp.color_profile);
+    #[cfg(test)]
+    p.uploaded.push((None, img.clone()));
+    let tex = match &mut p.anim_tex {
+        Some(t) => {
+            t.set(img, egui::TextureOptions::LINEAR);
+            t.clone()
+        }
+        None => {
+            let t = sc.ctx.load_texture("present-anim", img, egui::TextureOptions::LINEAR);
+            p.anim_tex = Some(t.clone());
+            t
+        }
+    };
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    sc.painter.with_clip_rect(sc.layout.screen).image(tex.id(), sc.layout.place.rect(b), uv, Color32::WHITE);
+    true
 }
 
 /// Milliseconds a smart-animate frame may take to build and render, so the transition plays at

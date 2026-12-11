@@ -170,6 +170,8 @@ struct Anim {
     follow: Option<(Pos2, Vec2, f32)>,
     /// A frame of it has been drawn (a Smart Animate's clock starts once its first frame is ready).
     shown: bool,
+    /// Cached plan, GPU layer sprites and retained dirty-rect renderer for a Smart Animate.
+    smart: Option<Box<draw::SmartCache>>,
 }
 
 /// What a wheel or drag scrolls: a frame with overflow (offsets in page units), or the whole view
@@ -351,6 +353,9 @@ pub struct Presenter {
     /// screen's texture.
     #[cfg(test)]
     uploaded: Vec<(Option<NodeId>, egui::ColorImage)>,
+    /// Tests: which Smart Animate rendering tier each frame used.
+    #[cfg(test)]
+    smart_stats: draw::SmartStats,
     temp: Option<Temp>,
     textures: HashMap<NodeId, FrameTex>,
     /// Counts the whole-frame textures drawn or kept, for the least recently used to be let go.
@@ -473,6 +478,8 @@ impl Presenter {
             anim_cost: None,
             #[cfg(test)]
             uploaded: Vec::new(),
+            #[cfg(test)]
+            smart_stats: draw::SmartStats::default(),
             temp: None,
             textures: HashMap::new(),
             texture_tick: 0,
