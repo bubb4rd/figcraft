@@ -17,6 +17,8 @@ use crate::params::{boolean, get, id, id_of, num, req_id, req_num, req_string, r
 use crate::{EngineError, Result, Session, bad, spec};
 
 mod instance;
+#[cfg(test)]
+mod library_main_tests;
 mod props;
 mod variants;
 
@@ -184,6 +186,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             hide_when_publishing
         ),
+        spec!(
+            "component.multiEditVariants",
+            "Edit matching layers in all variants",
+            "{on? (default: toggle)}  while on, an edit to a layer inside a variant also goes to the layers with the same name path in every other variant of its set (only the fields it changed, where the matching layer has them; variants without one are left alone), in the same undo step; what changes the tree (adding, removing, reordering, detaching, swapping, changing a layer's type) stays in its variant. A mode of this file's window, not saved → {on}",
+            false,
+            |s, p| super::view::toggle(s, p, "component.multiEditVariants")
+        ),
         spec!("component.detach", "Detach instance", "{ids?}", true, detach),
         spec!("component.resetInstance", "Reset all changes", "{ids?}", true, reset_instance),
         spec!(
@@ -196,7 +205,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.goToMain",
             "Go to main component",
-            "{id?}  selects the instance's main component; a library component's main is in its library file, which opens in a tab (or comes to the front) with the main selected. Returns {id} (the main in the file now shown), and `index` (the tab) when it went to a library file",
+            "{id?}  selects the instance's main component. Returns {id} and, for a library file on disk, `index` (the tab). For a team library, joins its file with the library's link (its access applies) and returns the collab.join session summary: the file opens in a new tab with the main selected and Return to instance offered, or says the main is no longer in it (collab.peers reports a failed join)",
             false,
             |s, p| {
                 let cmd = "component.goToMain";
@@ -271,7 +280,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.editProperty",
             "Edit component property",
-            "{id? (component or set), name, newName?, default? (variant properties: that variant takes the top-left place; boolean: the main's bound layers show or hide to match), value? + newValue? (rename a variant value), index? (variant properties: move to this place; the variants' names follow), preferred? (instance swap and slot properties: component or set ids offered first)}",
+            "{id? (component or set), name, newName?, default? (variant properties: that variant takes the top-left place; boolean: the main's bound layers show or hide to match), value? + newValue? (rename a variant value), index? (variant properties: move to this place; the variants' names follow), preferred? (instance swap and slot properties: component or set ids offered first), minItems? + maxItems? (slot properties: the fewest and most layers an instance's slot takes; 0 or null = no limit), preferredOnly? (slot properties: only instances of the preferred components go in), showEmpty? (slot properties: instances outline the slot while it is empty), fillItems? (slot properties: layers put in fill it across its auto layout direction)}",
             true,
             edit_prop
         ),
@@ -310,6 +319,27 @@ pub fn specs() -> Vec<CommandSpec> {
             ))
             }
         ),
+        spec!(
+            "component.map",
+            "List component dependencies",
+            "{} → {components: [{id, name, type, library?, uses: [ids of the components and sets its layers place instances of, nested instances swapped there included], usedBy: [ids], missing: [\"description\" | \"docsUrl\": the documentation it lacks; none for library copies]}]}  (components not in a set and component sets, by name; a variant counts as its set, so a variant nesting another of its set makes the set use itself; designSystem.open shows it)",
+            false,
+            |s, _| {
+                let doc = s.doc()?;
+                let rows: Vec<Value> = crate::components::dependency_map(doc)
+                    .into_iter()
+                    .filter_map(|e| {
+                        let n = doc.node(e.id)?;
+                        let mut v = json!({"id": e.id, "name": n.name, "type": n.kind.type_name(), "uses": e.uses, "usedBy": e.used_by, "missing": e.missing});
+                        if doc.is_remote(e.id) {
+                            v["library"] = json!(true);
+                        }
+                        Some(v)
+                    })
+                    .collect();
+                Ok(json!({"components": rows}))
+            }
+        ),
     ]
 }
 
@@ -327,7 +357,7 @@ pub(crate) struct ReturnPoint {
 impl Session {
     /// After Go to main component from `instance` in the tab with uid `from`: the main now
     /// selected in the active tab is the way back's starting point.
-    fn set_return_point(&mut self, from: u64, instance: NodeId) {
+    pub(crate) fn set_return_point(&mut self, from: u64, instance: NodeId) {
         self.return_point = self.ds().ok().and_then(|ds| match ds.selection.as_slice() {
             [main] => Some(ReturnPoint { tab: from, instance, main_tab: ds.uid, page: ds.page, main: *main }),
             _ => None,
@@ -355,6 +385,11 @@ impl Session {
     /// The tab (its uid) whose main "Return to instance" is offered on, while there is a way back.
     pub fn return_to_instance_tab(&self) -> Option<u64> {
         self.return_point.as_ref().map(|r| r.main_tab)
+    }
+
+    /// The tab (its uid) "Return to instance" goes back to, while there is a way back.
+    pub(crate) fn return_to_instance_target(&self) -> Option<u64> {
+        self.return_point.as_ref().map(|r| r.tab)
     }
 
     /// After a command that ran with the tab with uid `tab_before` in front: the way back ends
@@ -429,7 +464,14 @@ fn go_to_library_main(s: &mut Session, instance: NodeId, library: &str, name: &s
         .map(|l| l.path.clone())
         .ok_or_else(|| refuse(format!("the library \"{name}\" was removed from this file")))?;
     if crate::library_server::is_server_link(&path) {
-        return Err(refuse(format!("the main component is in the team library \"{name}\": open its file from the server to edit it")));
+        // Target the published main, not the imported copy in the consuming document.
+        let from = s.ds()?.uid;
+        return crate::live::join_library_main(s, &path, key, from, instance, name);
+    }
+    if crate::library_builtin::is_builtin_link(&path) {
+        return Err(refuse(format!(
+            "the main component is in the built-in library \"{name}\", which can't be edited: detach the instance to change it"
+        )));
     }
     if !craft_docpath::is_local(&path) {
         return Err(refuse(format!("{path}: a library is opened only from this computer")));
@@ -499,6 +541,11 @@ fn create_refusal(doc: &Document, ids: &[NodeId]) -> Option<&'static str> {
         && doc.node(*only).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }))
     {
         Some("the layer already is a component")
+    } else if let [only] = roots(doc, &distinct).as_slice()
+        && doc.node(*only).is_some_and(|n| n.repeat_shown().is_some())
+    {
+        // The group itself would become the component, and components draw no repeat.
+        Some("the group has a repeat: apply it or take it off first")
     } else {
         None
     }

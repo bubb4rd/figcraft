@@ -16,7 +16,9 @@ pub(crate) const TOGGLE_NOTES: &[(&str, &str, &str)] = &[
     ("view.snapGeometry", tr_noop("Snap to geometry on"), tr_noop("Snap to geometry off")),
     ("view.snapObjects", tr_noop("Snap to objects on"), tr_noop("Snap to objects off")),
     ("view.snapPixel", tr_noop("Snap to pixel grid on"), tr_noop("Snap to pixel grid off")),
+    ("component.multiEditVariants", tr_noop("Editing matching layers in all variants"), tr_noop("Editing one variant at a time")),
     ("pref.liveDrag", tr_noop("Redraw layers while dragging on"), tr_noop("Redraw layers while dragging off: only the outline moves")),
+    ("pref.followSpotlight", tr_noop("Following spotlights on"), tr_noop("Following spotlights off: your view stays when someone spotlights")),
 ];
 
 impl FigApp {
@@ -45,6 +47,7 @@ impl FigApp {
         if let Ok(v) = &r {
             self.note_toggle(id, v);
             self.note_skipped(id, v);
+            self.note_elsewhere(id, v);
         }
         r
     }
@@ -66,6 +69,23 @@ impl FigApp {
         if id == "text.calculate" && n > 0 {
             self.toast(crate::i18n::trn("{n} text layers aren't math and stayed as they were", n, &[]));
         }
+    }
+
+    /// Undo and redo take back only the page shown's steps: when it has none, or its step waits
+    /// for a later one on another page, say which page (#3421).
+    fn note_elsewhere(&mut self, id: &str, result: &Value) {
+        let Some(elsewhere) = result.get("elsewhere") else { return };
+        let Some(name) = elsewhere.get("name").and_then(Value::as_str) else { return };
+        let after = elsewhere.get("after").and_then(Value::as_bool).unwrap_or(false);
+        let page = [("page", &name as &dyn std::fmt::Display)];
+        let msg = match (id, after) {
+            ("edit.undo", false) => crate::i18n::trf("Nothing to undo on this page. The last change was made on {page}.", &page),
+            ("edit.redo", false) => crate::i18n::trf("Nothing to redo on this page. The next change was made on {page}.", &page),
+            ("edit.undo", true) => crate::i18n::trf("Undo the later change on {page} first: this page's change can't go before it.", &page),
+            ("edit.redo", true) => crate::i18n::trf("Redo the change on {page} first: this page's change can't come back before it.", &page),
+            _ => return,
+        };
+        self.toast(msg);
     }
 
     /// A programmatic command that changed the engine clipboard never wrote the system clipboard:
@@ -225,6 +245,10 @@ impl FigApp {
                     }
                 }
                 "document.editSource" => self.edit_document_source(),
+                #[cfg(not(target_arch = "wasm32"))]
+                "agent.renameLayers" => crate::rename_layers::start(self, &r.data),
+                #[cfg(not(target_arch = "wasm32"))]
+                "agent.generateVector" => crate::generate_vector::start(self, &r.data),
                 // A document's variable link (`document.followLink`): the engine found the variable.
                 "variable.open" => {
                     if let (Some(c), Some(id)) = (r.data["collection"].as_str(), r.data["id"].as_str()) {
@@ -263,6 +287,11 @@ impl FigApp {
                     self.ui.open_left_panel();
                     self.ui.versions = Default::default();
                 }
+                "panel.moreShapes" => {
+                    self.ui.left_tab = LeftTab::Shapes;
+                    self.ui.open_left_panel();
+                    self.ui.versions = Default::default();
+                }
                 "panel.versionHistory" => versions::open(self),
                 "view.versionCompare" => {
                     self.ui.version_compare = Some(crate::version_compare::CompareView::requested(&r.data));
@@ -274,6 +303,13 @@ impl FigApp {
                     self.ui.left_tab = LeftTab::Assets;
                     self.ui.open_left_panel();
                     self.ui.libraries = true;
+                    self.ui.design_map = false;
+                }
+                "panel.designSystem" => {
+                    self.ui.left_tab = LeftTab::Assets;
+                    self.ui.open_left_panel();
+                    self.ui.libraries = false;
+                    self.ui.design_map = true;
                 }
                 "home" => self.ui.home = true,
                 "home.templates" => {
@@ -375,6 +411,7 @@ impl FigApp {
                         // Crop mode takes the canvas: an open colour picker would edit the same paint.
                         self.ui.picker = None;
                         self.ui.crop = target;
+                        self.ui.crop_ratio = None;
                     }
                 }
                 "canvas.renameLabel" => {
@@ -446,11 +483,13 @@ impl FigApp {
         crate::control::background(self, ctx);
         self.restore.main_was = self.session.ds().ok().map(|d| d.uid);
         // What happened in a live session (the network woke us for it).
+        let panels = plugins_ui::panel_windows_now(self);
         if self.session.live_poll() {
             if let Some(m) = self.session.message.take() {
                 self.toast(live::failure_text(&m));
             }
             self.background_done(ctx);
+            plugins_ui::wake_detached_panels(self, ctx, &panels);
         }
         // A pass applies others' batches for a limited time: the rest come next frame.
         if self.session.live_backlog() {

@@ -63,9 +63,10 @@ fn each_agent_undoes_only_its_own_edits_never_human_or_other_agents() {
     assert!(s.doc().unwrap().contains(h));
     assert!(s.doc().unwrap().contains(b));
 
-    // Agent B undoes: only B disappears; human layer H remains.
+    // Agent B undoes: only B disappears; human layer H remains (and Agent A's undone layer stays gone).
     assert_eq!(s.execute_as_session(Some("Claude"), Some("sess-b"), "edit.undo", &json!({})).unwrap()["undone"], true);
     assert!(s.doc().unwrap().contains(h));
+    assert!(!s.doc().unwrap().contains(a));
     assert!(!s.doc().unwrap().contains(b));
 }
 

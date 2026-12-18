@@ -4,8 +4,7 @@ use super::actions::texture_scale;
 use super::layout::{Layout, Place, hotspots};
 use super::transition::{SmartPlan, SpriteSpec, transition_frames};
 use super::{
-    ACCENT, Anim, Color32, CornerRadius, FLASH_SECS, NodeId, OverlayState, Point, Pos2, Presenter, Rect, Stroke, StrokeKind, Transition, Vec2, pos2,
-    vec2,
+    Anim, Color32, CornerRadius, FLASH_SECS, NodeId, OverlayState, Point, Pos2, Presenter, Rect, Stroke, StrokeKind, Transition, Vec2, pos2, vec2,
 };
 
 pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, l: &Layout, now: f64) {
@@ -42,13 +41,20 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
                 // Without a device a dissolve shows both frames whole; on one, the screen clips.
                 let dissolve_both = l.device.is_none() && matches!(a.transition, Transition::Dissolve);
                 let clip = painter.with_clip_rect(if dissolve_both { l.screen.union(from_frame_rect) } else { l.screen });
+                let from_rect = from_rect.translate(off(from_frame_rect, f.from_off));
+                let to_rect = to_rect.translate(off(l.screen, f.to_off));
+                let tint = Color32::WHITE.gamma_multiply(f.to_alpha);
+                let visible = clip.clip_rect().intersect(to_rect);
+                if tint.a() > 0 && visible.is_positive() && !(f.from_on_top && from_rect.contains_rect(visible)) {
+                    p.visible_frame = Some(p.current);
+                }
                 let draw_from = |p: &egui::Painter| {
                     if f.from_alpha > 0.0 {
-                        p.image(ft.tex.id(), from_rect.translate(off(from_frame_rect, f.from_off)), uv, Color32::WHITE.gamma_multiply(f.from_alpha));
+                        p.image(ft.tex.id(), from_rect, uv, Color32::WHITE.gamma_multiply(f.from_alpha));
                     }
                 };
                 let draw_to = |p: &egui::Painter| {
-                    p.image(to.tex.id(), to_rect.translate(off(l.screen, f.to_off)), uv, Color32::WHITE.gamma_multiply(f.to_alpha));
+                    p.image(to.tex.id(), to_rect, uv, tint);
                 };
                 if f.from_on_top {
                     draw_to(&clip);
@@ -89,6 +95,9 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
         let detail = detail.map(|d| (sized(l.place.rect(d.bounds).translate(shift), &d.tex, ppp), d));
         let hole = detail.as_ref().map(|(r, _)| l.clip.intersect(*r));
         let whole = sized(base.translate(shift), &to.tex, ppp);
+        if on_clip.clip_rect().intersect(whole).is_positive() {
+            p.visible_frame = Some(p.current);
+        }
         for part in base_parts(l.clip, hole) {
             painter.with_clip_rect(part).image(to.tex.id(), whole, uv, Color32::WHITE);
         }
@@ -135,9 +144,14 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
     if now < p.flash_until {
         let (root, place, clip) = l.active(p.current);
         let a = ((p.flash_until - now) / FLASH_SECS) as f32;
+        let t = crate::theme::Tokens::get(ctx);
+        // Against the presentation's backdrop (the design under it can be any colour).
+        let mark = crate::theme::accent_over(&t, t.canvas);
         for (_, r) in hotspots(&l.disp, root, &place, clip) {
-            painter.rect_filled(r, CornerRadius::same(4), ACCENT.gamma_multiply(0.25 * a));
-            painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.5, ACCENT.gamma_multiply(a)), StrokeKind::Outside);
+            painter.rect_filled(r, CornerRadius::same(4), mark.gamma_multiply(0.25 * a));
+            // A contrasting halo outside the line keeps it visible over any colour the design has.
+            painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(3.5, crate::theme::ink_on(mark).gamma_multiply(a)), StrokeKind::Outside);
+            painter.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.5, mark.gamma_multiply(a)), StrokeKind::Outside);
         }
         ctx.request_repaint();
     }
@@ -214,7 +228,6 @@ fn run_smart(p: &mut Presenter, anim: &mut Anim, painter: &egui::Painter, ctx: &
     let px = l.scale * ppp;
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
-
     let rebuild = anim.smart.as_ref().is_none_or(|c| c.rev != p.rev || c.to_frame != p.current);
     if rebuild {
         let plan = SmartPlan::new(&anim.from_doc, anim.from_frame, &l.disp, p.current);
@@ -243,12 +256,13 @@ fn run_smart(p: &mut Presenter, anim: &mut Anim, painter: &egui::Painter, ctx: &
     let forced_cost = false;
 
     let mut drawn = false;
+    let mut drawn_visible = false;
     let mut used_adaptive = false;
     let mut retained_full_after_first = false;
 
     // Tier 1 (Step 2): GPU layer sprites (0 CPU rasterisation after frame 0).
     if !forced_cost && !cache.adaptive && clock.is_none() && cache.plan.sprites.is_some() {
-        let built_now = draw_sprites(cache, p.current, &sc);
+        let built_now = draw_sprites(cache, p.current, &sc, &mut drawn_visible);
         if let Some(built) = built_now {
             drawn = true;
             #[cfg(test)]
@@ -266,7 +280,7 @@ fn run_smart(p: &mut Presenter, anim: &mut Anim, painter: &egui::Painter, ctx: &
     if !drawn
         && !forced_cost
         && !cache.adaptive
-        && let Some(work) = draw_retained(cache, p.current, &sc)
+        && let Some(work) = draw_retained(cache, p.current, &sc, &mut drawn_visible)
     {
         drawn = true;
         #[cfg(test)]
@@ -284,11 +298,15 @@ fn run_smart(p: &mut Presenter, anim: &mut Anim, painter: &egui::Painter, ctx: &
     let detail = p.anim_detail;
     if !drawn {
         used_adaptive = true;
-        drawn = draw_adaptive(p, cache, &sc, detail);
+        drawn = draw_adaptive(p, cache, &sc, detail, &mut drawn_visible);
         #[cfg(test)]
         if drawn {
             p.smart_stats.adaptive_frames += 1;
         }
+    }
+
+    if drawn && drawn_visible && e > 0.0 {
+        p.visible_frame = Some(p.current);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -323,7 +341,7 @@ fn run_smart(p: &mut Presenter, anim: &mut Anim, painter: &egui::Painter, ctx: &
 }
 
 /// Build (if needed) and draw the GPU sprite tier; returns `Some(built_this_frame)` on success.
-fn draw_sprites(cache: &mut SmartCache, current: NodeId, sc: &SmartCtx<'_>) -> Option<bool> {
+fn draw_sprites(cache: &mut SmartCache, current: NodeId, sc: &SmartCtx<'_>, visible: &mut bool) -> Option<bool> {
     let specs = cache.plan.sprites.as_deref()?;
     let fonts = figcraft_text::layout_generation();
     let px_bits = sc.px.to_bits();
@@ -338,7 +356,9 @@ fn draw_sprites(cache: &mut SmartCache, current: NodeId, sc: &SmartCtx<'_>) -> O
     let base_rect = sc.layout.place.rect(sprites.base_bounds);
     let shift = to_pixel(base_rect.min, sc.ppp);
     let whole = sized(base_rect.translate(shift), &sprites.base_tex, sc.ppp);
-    sc.painter.with_clip_rect(sc.layout.screen).image(sprites.base_tex.id(), whole, uv, Color32::WHITE);
+    let clip = sc.painter.with_clip_rect(sc.layout.screen);
+    clip.image(sprites.base_tex.id(), whole, uv, Color32::WHITE);
+    *visible = clip.clip_rect().intersect(whole).is_positive();
 
     for item in &sprites.items {
         let (delta, alpha) = item.spec.eval(cache.plan.tw, cache.plan.tw_inv, sc.e);
@@ -398,7 +418,7 @@ fn build_sprites(plan: &SmartPlan, specs: &[SpriteSpec], current: NodeId, sc: &S
 }
 
 /// Render and draw through the retained dirty-rect renderer; returns the work done on success.
-fn draw_retained(cache: &mut SmartCache, current: NodeId, sc: &SmartCtx<'_>) -> Option<figcraft_render::Work> {
+fn draw_retained(cache: &mut SmartCache, current: NodeId, sc: &SmartCtx<'_>, visible: &mut bool) -> Option<figcraft_render::Work> {
     let tmp = Arc::new(cache.plan.eval(sc.e));
     let page = tmp.page_of(current)?;
     let bounds = figcraft_render::export_bounds(&tmp, current)?;
@@ -447,12 +467,14 @@ fn draw_retained(cache: &mut SmartCache, current: NodeId, sc: &SmartCtx<'_>) -> 
     let shift = to_pixel(r.min, sc.ppp);
     let r = sized(r.translate(shift), tex, sc.ppp);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    sc.painter.with_clip_rect(sc.layout.screen).image(tex.id(), r, uv, Color32::WHITE);
+    let clip = sc.painter.with_clip_rect(sc.layout.screen);
+    clip.image(tex.id(), r, uv, Color32::WHITE);
+    *visible = clip.clip_rect().intersect(r).is_positive();
     Some(work)
 }
 
 /// Full-frame adaptive-resolution fallback (used when full redraws exceed [`ANIM_FRAME_MS`]).
-fn draw_adaptive(p: &mut Presenter, cache: &SmartCache, sc: &SmartCtx<'_>, detail: f64) -> bool {
+fn draw_adaptive(p: &mut Presenter, cache: &SmartCache, sc: &SmartCtx<'_>, detail: f64, visible: &mut bool) -> bool {
     let tmp = cache.plan.eval(sc.e);
     let Some(b) = figcraft_render::export_bounds(&tmp, p.current) else { return false };
     let Some(pix) = figcraft_render::render_node_at(&tmp, p.current, texture_scale(sc.ctx, b, sc.px) * detail, sc.live) else {
@@ -473,7 +495,10 @@ fn draw_adaptive(p: &mut Presenter, cache: &SmartCache, sc: &SmartCtx<'_>, detai
         }
     };
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    sc.painter.with_clip_rect(sc.layout.screen).image(tex.id(), sc.layout.place.rect(b), uv, Color32::WHITE);
+    let clip = sc.painter.with_clip_rect(sc.layout.screen);
+    let rect = sc.layout.place.rect(b);
+    clip.image(tex.id(), rect, uv, Color32::WHITE);
+    *visible = clip.clip_rect().intersect(rect).is_positive();
     true
 }
 

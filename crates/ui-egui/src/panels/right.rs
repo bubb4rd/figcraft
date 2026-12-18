@@ -39,7 +39,7 @@ pub use menu::{
     blend_menu, context_popup, context_popup_or_keys, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup,
     menu_row,
 };
-pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_menu, row_rect};
+pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_menu, row_rect, submenu};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
 #[cfg(test)]
 pub(crate) use stroke::open_settings as open_stroke_settings;
@@ -153,6 +153,7 @@ pub(crate) fn share_button(app: &mut FigApp, ui: &mut Ui, at: Rect) {
     let label = ui.painter().layout_no_wrap(tr("Share").to_string(), semibold(11.5), t.accent_on);
     let resp = ui.interact(at, ui.scope_id().with("share"), Sense::click()).tip(tr("Share: live session, export"));
     ui.painter().rect_filled(at, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
+    ui.painter().rect_stroke(at, CornerRadius::same(6), egui::Stroke::new(1.0, t.accent_edge), egui::StrokeKind::Inside);
     ui.painter().galley(at.center() - label.size() / 2.0, label, t.accent_on);
     crate::live::share_popover(app, &resp);
 }
@@ -930,7 +931,12 @@ pub fn align_row(app: &mut FigApp, ui: &mut Ui, target: AlignTarget, can_align: 
         };
         picked.response.on_disabled_hover_text(why);
         if let Some(i) = picked.inner {
-            app.run(cmds[i], params());
+            // Shift aligns each layer to its own parent frame.
+            let mut p = params();
+            if !points && ui.input(|i| i.modifiers.shift) {
+                p["perParent"] = json!(true);
+            }
+            app.run(cmds[i], p);
         }
         if count > 2 {
             let more = icons::button(ui, Icon::DistributeH, 24.0, false, tr("Distribute and tidy"));
@@ -1131,7 +1137,7 @@ fn pin_square(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], c: SelConstraints) 
         let name = pin.name();
         a11y::toggle(&resp, name, on);
         let stroke = if on {
-            Stroke::new(2.0, t.accent)
+            Stroke::new(2.0, crate::theme::accent_mark(&t, t.field))
         } else if resp.hovered() || resp.has_focus() {
             Stroke::new(2.0, t.text)
         } else {

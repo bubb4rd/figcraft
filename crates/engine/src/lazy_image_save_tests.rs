@@ -44,11 +44,13 @@ fn in_place_save_pins_undo_only_lazy_images_before_replacing_backing_file() {
     let page = s.ds().unwrap().page;
     s.ds_mut().unwrap().history.undo.push(crate::HistoryEntry {
         label: "remove image".into(),
+        footprint: Arc::new(crate::Footprint::of(&before, &before, page, page)),
         doc: before,
         after: None,
         selection: Vec::new(),
         page,
         actor: crate::ActorId::Human,
+        diverged: false,
     });
     Arc::make_mut(&mut s.ds_mut().unwrap().doc).images.remove(&hash_b);
 
@@ -129,11 +131,13 @@ fn in_place_save_aborts_if_undo_only_lazy_image_cannot_be_pinned() {
     let page = s.ds().unwrap().page;
     s.ds_mut().unwrap().history.undo.push(crate::HistoryEntry {
         label: "remove image".into(),
+        footprint: Arc::new(crate::Footprint::of(&before, &before, page, page)),
         doc: before,
         after: None,
         selection: Vec::new(),
         page,
         actor: crate::ActorId::Human,
+        diverged: false,
     });
     Arc::make_mut(&mut s.ds_mut().unwrap().doc).images.remove(&hash_b);
 
@@ -175,11 +179,13 @@ fn in_place_save_pins_an_undo_image_whose_key_now_holds_other_bytes() {
     let page = s.ds().unwrap().page;
     s.ds_mut().unwrap().history.undo.push(crate::HistoryEntry {
         label: "replace image".into(),
+        footprint: Arc::new(crate::Footprint::of(&before, &before, page, page)),
         doc: before,
         after: None,
         selection: Vec::new(),
         page,
         actor: crate::ActorId::Human,
+        diverged: false,
     });
     Arc::make_mut(&mut s.ds_mut().unwrap().doc).images.insert("logo".into(), figcraft_doc::ImageData::new(Arc::new(new.clone()), 4, 3));
     s.execute("file.save", &json!({})).unwrap();

@@ -31,8 +31,10 @@ pub mod proto_run;
 pub mod restore;
 mod selection;
 mod sharing;
+pub mod tab_groups;
 pub use assets::components;
 pub use assets::library;
+pub use assets::library_builtin;
 pub use assets::library_relink;
 pub use assets::library_server;
 pub use assets::library_swap;
@@ -46,6 +48,7 @@ pub use automation::inspect;
 pub use automation::params;
 pub use boards::board;
 pub use boards::board_grid;
+pub use boards::board_mermaid;
 pub use boards::board_table;
 pub use boards::board_templates;
 pub use boards::timer_music;
@@ -108,7 +111,7 @@ pub use batch::{BatchScope, BatchStep};
 pub use cmd::{CommandSpec, all_commands, find_command};
 pub use figcraft_collab;
 pub use figcraft_doc as doc;
-pub use figcraft_svg::looks_like_svg;
+pub use figcraft_svg::{looks_like_svg, svg_input_byte_limit};
 pub use tools::{PointerEvent, PointerKind, ToolId};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,14 +131,14 @@ mod session;
 mod view_state;
 
 pub use derived::{changed_nodes, normalize};
-pub use doc_state::{ActorId, DocState, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
+pub use doc_state::{ActorId, DocState, Footprint, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
 pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
-    AgentSettings, Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, WhenAppClosed,
-    agents_consent, clamp_ui_scale,
+    ACCENT_PRESETS, AgentSettings, Clipboard, DEFAULT_ACCENT, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES,
+    UiRequest, WhenAppClosed, agents_consent, clamp_ui_scale, parse_accent,
 };
-pub use session::Forward;
+pub use session::{Forward, SavedAgentContext};
 pub use view_state::ViewState;
 
 /// The editing session: open documents, the current tool, clipboard and prefs.
@@ -163,6 +166,13 @@ pub struct Session {
     /// Nesting depth of [`Session::grouped`]; tabs closed while it is above zero are kept in
     /// `closed_in_group` so a failed group can bring them back.
     group_depth: usize,
+    /// Nesting depth of [`Session::execute`] (a batch runs its steps inside it).
+    exec_depth: usize,
+    /// A command runs as part of the open gesture ([`Session::execute_in_gesture`]).
+    in_gesture: bool,
+    /// A change of the font stand-ins made by the commands running now: settled when the outermost
+    /// command or group ends ([`fonts::settle_stand_ins`]).
+    pub(crate) stand_in_change: Option<fonts::StandInChange>,
     closed_in_group: Vec<DocState>,
     /// The files of the tabs closed in this session, the last closed last, for
     /// `file.reopenClosed` (at most `MAX_CLOSED_TABS`).
@@ -186,6 +196,8 @@ pub struct Session {
     pub projects: projects::Projects,
     /// Session restore: the last run's session while it is on offer, online files on their way.
     pub restore: restore::State,
+    /// The tab bar's groups of tabs (`tabGroup.*`).
+    pub tab_groups: tab_groups::TabGroups,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
     pub events: Arc<events::EventLog>,
     /// Events recorded inside a group: (kind, document, path, data).
@@ -203,6 +215,15 @@ pub struct Session {
     pub agent_presence: Option<agent::AgentPresence>,
     /// All active attached AI agents by session key ([`Session::agent_presences_at`]): display only.
     pub agent_presences: std::collections::BTreeMap<String, agent::AgentPresence>,
+    /// Whether the window's Agent tab has a model to send to, set by the app each frame
+    /// (`object.renameFromContent` asks it); headless sessions leave it at `None`.
+    pub agent_model: agent::AgentModel,
+    /// Whether the window is waiting for the model's drawing for a `vector.generate`, set by the
+    /// app each frame; one is drawn at a time.
+    pub vector_generating: bool,
+    /// A call is acting on a file brought forward from behind the tab in front
+    /// ([`Session::bring_forward`]); the user's tab comes back when it ends.
+    pub(crate) behind_front: bool,
     /// The instance "Go to main component" came from, while the main it went to is still the
     /// selection there (`component.returnToInstance`).
     pub(crate) return_point: Option<cmd::component::ReturnPoint>,
@@ -289,7 +310,13 @@ mod board_ink_lasso_tests;
 #[cfg(test)]
 mod board_ink_pens_tests;
 #[cfg(test)]
+mod board_library_sticker_tests;
+#[cfg(test)]
 mod board_link_tests;
+#[cfg(test)]
+mod board_mention_tests;
+#[cfg(test)]
+mod board_mermaid_tests;
 #[cfg(test)]
 mod board_mindmap_down_tests;
 #[cfg(test)]
@@ -307,6 +334,8 @@ mod board_mindmap_sides_tests;
 #[cfg(test)]
 mod board_mindmap_tests;
 #[cfg(test)]
+mod board_more_shapes_tests;
+#[cfg(test)]
 mod board_reshape_tests;
 #[cfg(test)]
 mod board_route_around_tests;
@@ -318,6 +347,8 @@ mod board_stack_tests;
 mod board_sticker_tests;
 #[cfg(test)]
 mod board_table_columns_tests;
+#[cfg(test)]
+mod board_table_csv_export_tests;
 #[cfg(test)]
 mod board_table_paste_tests;
 #[cfg(test)]
@@ -379,6 +410,10 @@ mod component_codegen_tests;
 #[cfg(test)]
 mod component_cycle_tests;
 #[cfg(test)]
+mod component_docs_tests;
+#[cfg(test)]
+mod component_map_tests;
+#[cfg(test)]
 mod components_behaviour_tests;
 #[cfg(test)]
 mod components_scale_tests;
@@ -439,6 +474,8 @@ mod duplicate_map_tests;
 #[cfg(test)]
 mod duplicate_spacing_tests;
 #[cfg(test)]
+mod dynamic_stroke_tests;
+#[cfg(test)]
 mod effects_tests;
 #[cfg(test)]
 mod events_tests;
@@ -489,6 +526,8 @@ mod frames_behaviour_tests;
 #[cfg(test)]
 mod fx_behaviour_tests;
 #[cfg(test)]
+mod generate_vector_tests;
+#[cfg(test)]
 mod gesture_preview_tests;
 #[cfg(test)]
 mod gradient_shorthand_tests;
@@ -511,6 +550,8 @@ mod huge_stroke_tests;
 #[cfg(test)]
 mod id_params_behaviour_tests;
 #[cfg(test)]
+mod image_alt_tests;
+#[cfg(test)]
 mod image_crop_tests;
 #[cfg(test)]
 mod image_data_tests;
@@ -518,6 +559,8 @@ mod image_data_tests;
 mod image_edit_tests;
 #[cfg(test)]
 mod image_hit_tests;
+#[cfg(test)]
+mod image_place_queue_tests;
 #[cfg(test)]
 mod image_readable_tests;
 #[cfg(test)]
@@ -562,6 +605,8 @@ mod lazy_image_save_tests;
 mod library_asset_counts_tests;
 #[cfg(test)]
 mod library_beacon_tests;
+#[cfg(test)]
+mod library_builtin_tests;
 #[cfg(test)]
 mod library_mode_counts_tests;
 #[cfg(test)]
@@ -621,6 +666,10 @@ mod mind_map_handle_tests;
 #[cfg(test)]
 mod motion_svg_tests;
 #[cfg(test)]
+mod motion_video_tests;
+#[cfg(test)]
+mod motion_webm_tests;
+#[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
 mod moved_by_tests;
@@ -656,6 +705,8 @@ mod page_delete_neighbour_tests;
 mod page_opening_tests;
 #[cfg(test)]
 mod page_target_tests;
+#[cfg(test)]
+mod page_undo_tests;
 #[cfg(test)]
 mod paint_index_tests;
 #[cfg(test)]
@@ -753,6 +804,8 @@ mod proto_tail_tests;
 #[cfg(test)]
 mod raw_tests;
 #[cfg(test)]
+mod rename_content_tests;
+#[cfg(test)]
 mod reopen_tests;
 #[cfg(test)]
 mod responsive_tests;
@@ -808,6 +861,8 @@ mod shift_double_click_tests;
 mod shortcut_parity_tests;
 #[cfg(test)]
 mod sketch_import_tests;
+#[cfg(test)]
+mod slot_settings_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]
@@ -891,6 +946,8 @@ mod variant_binding_import_tests;
 #[cfg(test)]
 mod variant_mode_switch_tests;
 #[cfg(test)]
+mod variant_multi_edit_tests;
+#[cfg(test)]
 mod variant_scale_tests;
 #[cfg(test)]
 mod variant_shared_props_tests;
@@ -924,6 +981,8 @@ mod vote_history_tests;
 mod vue_codegen_tests;
 #[cfg(test)]
 mod webm_import_tests;
+#[cfg(test)]
+mod widget_field_settings_tests;
 #[cfg(test)]
 mod widget_hover_tests;
 #[cfg(test)]

@@ -547,7 +547,10 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     {
         crate::control_async::poll(app, ctx);
         let roots = app.automation_roots.clone();
-        let calls = app.chat.take_bridge_calls(roots);
+        // The mode of the window the turn works in, not of the main window.
+        let turn_window = app.chat.turn_window().unwrap_or(app.windows.focused);
+        let developer_mode = crate::windows::as_window(app, turn_window, |app| crate::chat::developer_mode(app)).unwrap_or(false);
+        let calls = app.chat.take_bridge_calls(roots, developer_mode);
         app.control_queue.extend(calls);
     }
     let now = app.clock.now();
@@ -858,6 +861,14 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         app.control_queue.push(r);
         return;
     }
+    // An in-app agent call checks this window's mode before any path can start its work (a save
+    // or a video export runs on a worker without reaching `handle`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(e) = crate::chat::refuse_in_developer_mode(app, &r.method, &r.params) {
+        let _ = r.reply.send(ControlReply { id: r.id, result: Err(e) });
+        ctx.request_repaint();
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if crate::control_async::waits_for_save(app, &r) {
         app.control_queue.push(r);
@@ -1100,10 +1111,11 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     let key = p.get("key").and_then(Value::as_str).ok_or("`key` required")?;
     let m = figcraft_engine::keymap::Mods { shift: b(p, "shift"), alt: b(p, "alt"), cmd: b(p, "cmd"), ctrl: b(p, "ctrl") };
     let platform = crate::shortcuts::platform();
-    use figcraft_engine::keymap::{Context, lookup, normalize};
+    use figcraft_engine::keymap::{Context, lookup_where, normalize};
     // Text editing keys go to the editor (after the shortcuts live while editing).
     if app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-        if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|bd| (m.cmd || m.alt || m.ctrl) && crate::shortcuts::applies(app, bd)) {
+        if let Some(bd) = lookup_where(platform, Context::Text, key, m, |bd| crate::shortcuts::applies(app, bd)).filter(|_| m.cmd || m.alt || m.ctrl)
+        {
             crate::menus::invoke(app, bd.id);
             return Ok(json!({"command": bd.id}));
         }
@@ -1127,7 +1139,7 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
         let r = crate::comments::step(app, ctx, if matches!(key, "ArrowUp" | "Up") { -1 } else { 1 });
         return Ok(json!({"comment": r.and_then(|v| v.get("id").cloned())}));
     }
-    if let Some(bd) = lookup(platform, Context::Canvas, key, m).filter(|bd| crate::shortcuts::applies(app, bd)) {
+    if let Some(bd) = lookup_where(platform, Context::Canvas, key, m, |bd| crate::shortcuts::applies(app, bd)) {
         crate::shortcuts::run_binding(app, bd.id);
         return Ok(json!({"command": bd.id}));
     }
@@ -1312,6 +1324,7 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
             "agent" => crate::LeftTab::Agent,
             #[cfg(not(target_arch = "wasm32"))]
             "icons" => crate::LeftTab::Icons,
+            "shapes" => crate::LeftTab::Shapes,
             _ => crate::LeftTab::File,
         };
     }
@@ -1514,12 +1527,13 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
         app.ui.expanded.clear();
     }
     // The interaction editor popover in the Prototype panel: [layer id, index]; null closes it.
+    let viewport = crate::windows::viewport(app.windows.current);
     match p.get("protoEditor") {
-        Some(Value::Null) => crate::proto_panel::open_editor(ctx, None),
+        Some(Value::Null) => crate::proto_panel::open_editor_in(ctx, viewport, None),
         Some(Value::Array(a)) => {
             let id = a.first().and_then(Value::as_u64).ok_or("protoEditor: [layer id, interaction index]")?;
             let k = a.get(1).and_then(Value::as_u64).unwrap_or(0) as usize;
-            crate::proto_panel::open_editor(ctx, Some((figcraft_doc::NodeId(id), k)));
+            crate::proto_panel::open_editor_in(ctx, viewport, Some((figcraft_doc::NodeId(id), k)));
         }
         _ => {}
     }
@@ -1642,6 +1656,31 @@ fn document_of(p: &Value) -> Option<&Value> {
 
 /// Run `f` with the request's `document` in front and the user's tab back afterwards, else on the
 /// tab in front (the same swap a command run in the background makes).
+/// What `ui.render` asks for: its scale, the file to write, and the layers to draw as
+/// `file.export` picks them (the ids given, else the selection, else the page).
+pub(crate) fn render_request(p: &Value) -> (f64, Option<String>, Value) {
+    let scale = p.get("scale").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.01, figcraft_doc::ExportSize::MAX_SCALE);
+    let path = p.get("path").and_then(Value::as_str).map(str::to_owned);
+    let ids: Vec<figcraft_doc::NodeId> =
+        p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
+    let targets = if ids.is_empty() { json!({}) } else { json!({"ids": ids}) };
+    (scale, path, targets)
+}
+
+/// `ids` as a PNG drawn as the canvas draws them (a render shows the design: fills hidden from
+/// exports included), written to `path` or answered as base64 `data`.
+pub(crate) fn render_png(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId], scale: f64, path: Option<String>) -> Result<Value, String> {
+    use base64::Engine as _;
+    let bytes = figcraft_engine::cmd::file::design_bytes(doc, ids, figcraft_doc::ExportFormat::Png, scale).map_err(|e| e.to_string())?;
+    match path {
+        Some(path) => {
+            figcraft_engine::file_access::write(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok(json!({"path": path, "bytes": bytes.len(), "format": "png"}))
+        }
+        None => Ok(json!({"format": "png", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
+    }
+}
+
 pub(crate) fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     let Some(target) = document_of(p) else { return f(&mut app.session) };
     let forward = app.session.bring_forward(target).map_err(|e| e.to_string())?;
@@ -1687,6 +1726,9 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
     // panel can tell its steps from the person's (Undo answer takes back only the agent's).
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // An in-app agent call checks this window's mode here, as it runs, not where it was queued.
+        let unmarked = crate::chat::refuse_in_developer_mode(app, method, p)?;
+        let p = unmarked.as_ref().unwrap_or(p);
         let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
         let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
         let r = handle_method(app, ctx, method, p);
@@ -1817,18 +1859,14 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             Ok(app.inspect())
         }
         "ui.render" => {
-            let scale = p.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
-            let ids: Vec<figcraft_doc::NodeId> =
-                p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
-            let mut params = json!({"format": "png", "scale": scale});
-            if let Some(path) = p.get("path").and_then(Value::as_str) {
-                params["path"] = json!(path);
-            }
-            if !ids.is_empty() {
-                params["ids"] = json!(ids);
-            }
+            let (scale, path, targets) = render_request(p);
             let agent_session = p.get("agentSession").and_then(Value::as_str);
-            in_document(app, p, |s| s.with_agent_context(agent_session, |s| s.execute("file.export", &params).map_err(|e| e.to_string())))
+            in_document(app, p, |s| {
+                s.with_agent_context(agent_session, |s| {
+                    let ids = figcraft_engine::cmd::file::export_ids(s, &targets).map_err(|e| e.to_string())?;
+                    render_png(s.doc().map_err(|e| e.to_string())?, &ids, scale, path)
+                })
+            })
         }
         "app.quit" => {
             // With Keep unsaved files when quitting on, unsaved files are kept for the next start
