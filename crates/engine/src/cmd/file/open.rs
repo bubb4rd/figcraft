@@ -120,27 +120,39 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return open_data(s, &d, p, variables.as_ref());
     }
     let path = req_string("file.open", p, "path")?;
+    let background = boolean(p, "background").unwrap_or(false) && !s.docs.is_empty();
     crate::file_access::allow(&path, crate::file_access::Access::Read)?;
-    // Already open (also through a path alias): switch to it, and say when the file changed on
-    // disk since this tab read or saved it (`stale`), or read it again (`reload`).
+    // Already open (also through a path alias): switch to it (unless opening in the background),
+    // and say when the file changed on disk since this tab read or saved it (`stale`), or read it
+    // again (`reload`).
     if let Some(i) = s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path))) {
-        s.active = i;
-        remember(s, &path);
-        let stale = s.ds()?.on_disk.as_ref().is_some_and(|read| crate::library::stat(&path).ok().as_ref() != Some(read));
-        if !boolean(p, "reload").unwrap_or(false) {
-            return Ok(if stale { json!({"index": i, "stale": true}) } else { json!({"index": i}) });
+        let uid = s.docs[i].uid;
+        if !background {
+            s.active = i;
         }
-        if s.ds()?.is_dirty() {
+        remember(s, &path);
+        let stale = s.docs.get(i).and_then(|d| d.on_disk.as_ref()).is_some_and(|read| crate::library::stat(&path).ok().as_ref() != Some(read));
+        if !boolean(p, "reload").unwrap_or(false) {
+            return Ok(if stale { json!({"index": i, "id": uid, "stale": true}) } else { json!({"index": i, "id": uid}) });
+        }
+        if s.docs.get(i).is_some_and(DocState::is_dirty) {
             return Err(EngineError::Disabled(
                 "file.open".into(),
                 "the open copy has unsaved changes: save them, or Revert to saved to drop them".into(),
             ));
         }
-        if s.live().doc_uid.is_some() {
+        if s.live.doc(uid).is_some() {
             return Err(EngineError::Disabled("file.open".into(), "leave the live session before reading the file again".into()));
         }
-        revert(s)?;
-        return Ok(json!({"index": i, "reloaded": true}));
+        let prev_active = s.active;
+        s.active = i;
+        let reverted = revert(s);
+        if background {
+            s.active = prev_active.min(s.docs.len().saturating_sub(1));
+        }
+        reverted?;
+        let new_uid = s.docs.get(i).map_or(uid, |d| d.uid);
+        return Ok(json!({"index": i, "id": new_uid, "reloaded": true}));
     }
     // Stamped before reading: a change made during the read makes the next save refuse.
     let on_disk = crate::library::stat(&path).ok();
@@ -162,10 +174,14 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         .with_branches(loaded.branches)
         .with_images_left_in_file(&path, images_left_out);
     ds.on_disk = on_disk.filter(|_| native);
+    let uid = ds.uid;
     s.docs.push(ds);
-    s.active = s.docs.len() - 1;
-    s.restore_view();
-    let mut out = json!({"index": s.active, "summary": summary});
+    let index = s.docs.len() - 1;
+    if !background {
+        s.active = index;
+    }
+    s.restore_view_at(index);
+    let mut out = json!({"index": index, "id": uid, "summary": summary});
     out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
     if retryable {
         out["retryWithHigherFigLimits"] = json!(true);
@@ -341,6 +357,10 @@ pub(super) fn revert(s: &mut Session) -> Result<()> {
             .with_images_left_in_file(&path, loaded.images_past_budget);
         slot.on_disk = on_disk;
     }
+    // The file stays in its tab's group.
+    if let Some(new) = s.docs.get(i).map(|d| d.uid) {
+        s.tab_groups.replace(uid, new);
+    }
     // Edits on its branch tabs are reverted too.
     crate::branches::close_tabs(s, uid, None);
     Ok(())
@@ -356,9 +376,15 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
         load_with(&bytes, &name, variables, &figcraft_format::rest::no_images, boolean(p, "higherFigLimits").unwrap_or(false))?;
     let warnings = rest || matches!(ext(&name).as_str(), "svg" | "penpot");
     let summary = import_summary(&loaded.doc);
-    s.docs.push(DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches));
-    s.active = s.docs.len() - 1;
-    let mut out = json!({"index": s.active, "summary": summary});
+    let background = boolean(p, "background").unwrap_or(false) && !s.docs.is_empty();
+    let ds = DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches);
+    let uid = ds.uid;
+    s.docs.push(ds);
+    let index = s.docs.len() - 1;
+    if !background {
+        s.active = index;
+    }
+    let mut out = json!({"index": index, "id": uid, "summary": summary});
     out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
     if retryable {
         out["retryWithHigherFigLimits"] = json!(true);
@@ -366,24 +392,87 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
     Ok(out)
 }
 
+/// Whether `file.import` places the file `name` as an image layer (pictures, camera raw files and
+/// videos), not as an SVG frame or a design file's pages.
+fn places_as_image(name: &str) -> bool {
+    !matches!(ext(name).as_str(), "csv" | "svg" | "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd")
+}
+
+/// Space between the files `file.import {files}` places side by side.
+const PLACE_ALL_GAP: f64 = 20.0;
+
+/// `file.import {files}`: each file imported in turn, side by side from `x`, `y` (default the view's
+/// centre), all in the one command (one undo step). Returns the placed layers' `ids`, and the
+/// `warnings` of all of them.
+fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
+    const CMD: &str = "file.import";
+    let files = files.as_array().filter(|f| !f.is_empty()).ok_or_else(|| bad(CMD, "`files` must be a non-empty array"))?;
+    if ["path", "data", "target", "width", "drag"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(bad(CMD, "pass `files`, or `path` or `data` for one file"));
+    }
+    // Every entry is checked before any is imported: a refused list changes nothing.
+    for f in files {
+        let entry = f.as_object().ok_or_else(|| bad(CMD, "each of `files` is {path} or {data, name}"))?;
+        if let Some(k) = entry.keys().find(|k| !matches!(k.as_str(), "path" | "data" | "name")) {
+            return Err(bad(CMD, format!("`files` entries take path, data and name, not `{k}`")));
+        }
+        let name = string(f, "path").or_else(|| string(f, "name")).unwrap_or_else(|| "import.png".into());
+        if !places_as_image(&name) {
+            return Err(bad(CMD, format!("`files` takes images only, not {}", file_stem(&name))));
+        }
+    }
+    let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+    let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
+    let (mut ids, mut warnings) = (Vec::new(), Vec::new());
+    for f in files {
+        let mut one = f.clone();
+        one["x"] = json!(x);
+        one["y"] = json!(y);
+        let out = import(s, &one)?;
+        warnings.extend(out.get("warnings").and_then(Value::as_array).into_iter().flatten().cloned());
+        if let Some(id) = out.get("id").and_then(crate::params::id_of) {
+            ids.push(id);
+            x = s.doc()?.world_bounds(id).map_or(x, |b| b.x1 + PLACE_ALL_GAP);
+        }
+    }
+    s.set_selection(ids.clone());
+    let mut out = json!({"ids": ids});
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
+}
+
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(files) = p.get("files") {
+        return import_all(s, p, files);
+    }
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;
     let (bytes, name) = if let Some(path) = &path {
-        (read(path)?, path.clone())
+        let bytes = if ext(path) == "csv" { super::load::read_capped(path, crate::board_table::MAX_CSV_BYTES)? } else { read(path)? };
+        (bytes, path.clone())
     } else if let Some(d) = string(p, "data") {
         let d = d.split_once(',').map(|(_, b)| b.to_string()).unwrap_or(d);
-        (
-            base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.import", e.to_string()))?,
-            string(p, "name").unwrap_or_else(|| "import.png".into()),
-        )
+        let name = string(p, "name").unwrap_or_else(|| "import.png".into());
+        // Every 4 base64 characters decode to 3 bytes, less the final padding: a CSV too large isn't decoded.
+        let t = d.trim();
+        let padding = t.bytes().rev().take(2).filter(|&b| b == b'=').count() as u64;
+        if ext(&name) == "csv" && (t.len() as u64 / 4 * 3).saturating_sub(padding) > crate::board_table::MAX_CSV_BYTES {
+            return Err(crate::board_table::csv_too_large());
+        }
+        (base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.import", e.to_string()))?, name)
     } else {
         return Err(bad("file.import", "pass `path` or `data`"));
     };
     let page = s.page()?;
     let (x, y) = (num(p, "x"), num(p, "y"));
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+    if !places_as_image(&name) && ["target", "width", "drag"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(bad("file.import", "`target`, `width` and `drag` are for images"));
+    }
     match ext(&name).as_str() {
+        "csv" => crate::board_table::import_csv(s, &bytes, p),
         "svg" => {
             let doc = s.doc_mut()?;
             let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));
@@ -431,10 +520,13 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            crate::cmd::create::place_image(
-                s,
-                &json!({"data": b64, "x": x.unwrap_or(center.0), "y": y.unwrap_or(center.1), "name": file_stem(&name)}),
-            )
+            let mut place = json!({"data": b64, "x": x.unwrap_or(center.0), "y": y.unwrap_or(center.1), "name": file_stem(&name)});
+            for key in ["target", "width", "drag"] {
+                if let Some(v) = p.get(key) {
+                    place[key] = v.clone();
+                }
+            }
+            crate::cmd::create::place_image(s, &place)
         }
     }
 }

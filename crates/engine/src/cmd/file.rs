@@ -28,8 +28,9 @@ pub(crate) use export::FORBIDDEN_FILE_NAME_CHARS;
 use export::add_member;
 pub(super) use export::export_setting;
 pub use export::{
-    ExportJob, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids, export_jobs, export_scale,
-    exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes, safe_file_name,
+    ExportJob, backdrop_layers, clipboard_selection_name, copy_png, copy_svg, design_bytes, drawn_layers, export_area, export_bytes,
+    export_bytes_with, export_ids, export_jobs, export_scale, exportable_layers, fig_bytes, frames_pdf, jam_bytes, jobs_for, penpot_bytes,
+    safe_file_name,
 };
 use export::{export, export_frames_pdf, export_layers, pdf_bytes};
 use export_html::export_prototype_html;
@@ -47,7 +48,7 @@ use open::{import, open_recent, refresh, remember_closed, reopen_closed, revert}
 pub(crate) use save::save_ends_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use save::{CompletedNativeSave, PreparedNativeSave};
-pub use save::{FileSnapshot, file_bytes, file_bytes_at, thumbnail};
+pub use save::{FileSnapshot, can_be_cover, file_bytes, file_bytes_at, thumbnail};
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
 pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
@@ -56,36 +57,44 @@ use version::{autosave, compare_versions, restore_version, save_version, version
 /// A new file of `kind` in a tab of its own.
 fn new_file(s: &mut Session, p: &Value, kind: FileKind) -> Result<Value> {
     let name = string(p, "name").unwrap_or_else(|| if kind == FileKind::Board { "Untitled board" } else { "Untitled" }.into());
+    let background = boolean(p, "background").unwrap_or(false) && !s.docs.is_empty();
     let mut doc = Document::new(name);
     doc.kind = kind;
     // A property of the page from here on: a later change of theme leaves it alone. Boards are
     // light whatever the theme.
-    let background = if kind == FileKind::Board { BOARD_PAGE } else { s.new_page_background() };
+    let background_color = if kind == FileKind::Board { BOARD_PAGE } else { s.new_page_background() };
     for page in doc.pages.clone() {
         if let Some(NodeKind::Page { background: b, .. }) = doc.node_mut(page).map(|n| &mut n.kind) {
-            *b = background;
+            *b = background_color;
         }
     }
-    s.docs.push(DocState::new(doc, None));
-    s.active = s.docs.len() - 1;
-    Ok(json!({"index": s.active, "kind": kind.id()}))
+    let ds = DocState::new(doc, None);
+    let uid = ds.uid;
+    s.docs.push(ds);
+    let index = s.docs.len() - 1;
+    if !background {
+        s.active = index;
+    }
+    Ok(json!({"index": index, "id": uid, "kind": kind.id()}))
 }
 
 /// File commands shared by the UI, CLI and automation, including conflict-safe saves and refresh.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        spec!("file.new", "New design file", "{name?}", false, |s, p| new_file(s, p, FileKind::Design)),
+        spec!("file.new", "New design file", "{name?, background? (open in a background tab without switching the active tab)}", false, |s, p| {
+            new_file(s, p, FileKind::Design)
+        }),
         spec!(
             "file.newBoard",
             "New board",
-            "{name?}  a board: sticky notes, shapes with text, connectors, marker and stamps on a light page",
+            "{name?, background? (open in a background tab without switching the active tab)}  a board: sticky notes, shapes with text, connectors, marker and stamps on a light page",
             false,
             |s, p| new_file(s, p, FileKind::Board)
         ),
         spec!(
             "file.open",
             "Open",
-            "{path | data (base64) + name (tells the format; opens as a new unsaved document), variables? (REST: the local variables JSON as an object, JSON text or a path; default `<name>.variables.json` or `variables.json` next to the file), higherFigLimits? (.fig: allow more memory for this open), reload? (a file already open: read it again into its tab, which must have no unsaved changes)} (.figcraft, .json: FigCraft or REST API file JSON, .fig (best effort), .penpot, .sketch (Sketch 48 or newer, best effort), .xd (Adobe XD, best effort), .svg, .png, .jpg …); REST, .fig, .penpot, .sketch and .xd imports return `warnings`; a file opened anew returns `summary` {name, pages, layers, images} (one that was already open returns its `index`, with `stale: true` when the file changed on disk since the tab read or saved it, or `reloaded: true` after `reload`)",
+            "{path | data (base64) + name (tells the format; opens as a new unsaved document), variables? (REST: the local variables JSON as an object, JSON text or a path; default `<name>.variables.json` or `variables.json` next to the file), higherFigLimits? (.fig: allow more memory for this open), reload? (a file already open: read it again into its tab, which must have no unsaved changes), background? (open in a background tab without switching the active tab)} (.figcraft, .json: FigCraft or REST API file JSON, .fig (best effort), .penpot, .sketch (Sketch 48 or newer, best effort), .xd (Adobe XD, best effort), .svg, .png, .jpg …); REST, .fig, .penpot, .sketch and .xd imports return `warnings`; a file opened anew returns `summary` {name, pages, layers, images} (one that was already open returns its `index` and `id`, with `stale: true` when the file changed on disk since the tab read or saved it, or `reloaded: true` after `reload`)",
             false,
             open
         ),
@@ -127,7 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.export",
             "Export",
-            "{ids? (default selection, else the page), format? (png|jpg|svg|pdf|webp|xml (an Android Vector Drawable, with `warnings` for what it changed or left out), or fig: the whole file as .fig, experimental, with `warnings` for what was left out; other apps may not open every file; or jam: a board as a FigJam .jam, experimental, its stickies and shapes with text as FigJam's own, other board objects as plain layers, with `warnings` for what was left out or written plainly (a design file is refused); or penpot: the whole file as a Penpot 2.x archive, with warnings for unsupported content), scale? (default 1) | size? (2x|512w|512h or {by: scale|width|height, value}: a scale, or a width or height in pixels), path? (else returns base64 `data`), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk?, outputIntent? (PDF print options; outputIntent: CMYK colour with the profile of its conversion as the output intent), contentsOnly? (default true; false also draws the layers that show in their area), includeBoundingBox? (true: only the layers' own boxes, cutting off shadows and outside strokes), svgOutlineText? (default true), svgSimplifyStroke? (default true), svgIdAttribute? (SVG ids, XML android:name), vdCompat? (XML: bestEffort (default: approximate with a warning)|exact (leave out what can't be exact, with a warning)|ignore (no warnings)), colorProfile? (PNG, JPG and WebP: sameAsFile (default: the document's profile)|srgb|displayP3; colors convert, out-of-gamut ones clip; SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK, with outputIntent tagged by its CMYK profile), quality? (JPG: 1-100, default 90)}",
+            "{ids? (default selection, else the page), format? (png|jpg|svg|pdf|webp|xml (an Android Vector Drawable, with `warnings` for what it changed or left out), or fig: the whole file as .fig, experimental, with `warnings` for what was left out; other apps may not open every file; or jam: a board as a FigJam .jam, experimental, its stickies and shapes with text as FigJam's own, other board objects as plain layers, with `warnings` for what was left out or written plainly (a design file is refused); or penpot: the whole file as a Penpot 2.x archive, with warnings for unsupported content; or csv: on a board, the selected table's cells, or a row per selected sticky (Text, Color, Author, Stamps under a header row), quoted per RFC 4180, with `rows`), scale? (default 1) | size? (2x|512w|512h or {by: scale|width|height, value}: a scale, or a width or height in pixels), path? (else returns base64 `data`), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk?, outputIntent? (PDF print options; outputIntent: CMYK colour with the profile of its conversion as the output intent), contentsOnly? (default true; false also draws the layers that show in their area), includeBoundingBox? (true: only the layers' own boxes, cutting off shadows and outside strokes), svgOutlineText? (default true), svgSimplifyStroke? (default true), svgIdAttribute? (SVG ids, XML android:name), vdCompat? (XML: bestEffort (default: approximate with a warning)|exact (leave out what can't be exact, with a warning)|ignore (no warnings)), colorProfile? (PNG, JPG and WebP: sameAsFile (default: the document's profile)|srgb|displayP3; colors convert, out-of-gamut ones clip; SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK, with outputIntent tagged by its CMYK profile), quality? (JPG: 1-100, default 90)}",
             false,
             export
         ),
@@ -175,7 +184,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.import",
             "Import",
-            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path)}  SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
+            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path), target? (an image: becomes this layer's fill instead of a layer of its own), width? (an image: placed this wide, its height keeping the image's proportions), drag? ([x, y], an image: where a drag from x, y ended; the image takes the box the drag spans at its proportions), files? ([{path | data + name}] in place of one file: placed side by side from x, y in one undo step; returns {ids})}  CSV becomes a board table (warnings when truncated to 50 rows or 20 columns), SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
             true,
             import
         ),
@@ -186,7 +195,7 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             super::create::place_image
         ),
-        spec!("file.close", "Close tab", "{index?, force? (discard unsaved changes)}", false, close),
+        spec!("file.close", "Close tab", "{index?, id? (document uid or file link from doc.list), force? (discard unsaved changes)}", false, close),
         spec!(
             "file.reopenClosed",
             "Reopen closed tab",
@@ -201,20 +210,33 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             refresh
         ),
-        spec!("file.moveTab", "Move tab", "{from, to} (indices among open documents)", false, |s, p| {
-            let from = req_index("file.moveTab", p, "from")?;
-            let to = req_index("file.moveTab", p, "to")?;
-            if from >= s.docs.len() || to >= s.docs.len() {
-                return Err(bad("file.moveTab", "no such document"));
+        spec!(
+            "file.moveTab",
+            "Move tab",
+            "{from, to (indices among open documents), group? (a tab group's id: the tab joins it; null: it leaves its group; default: it joins the group of the tabs either side, or stays in its own beside one of its tabs)}  a group's tabs stay side by side → {index (where the tab is now)}",
+            false,
+            |s, p| {
+                let from = req_index("file.moveTab", p, "from")?;
+                let to = req_index("file.moveTab", p, "to")?;
+                if from >= s.docs.len() || to >= s.docs.len() {
+                    return Err(bad("file.moveTab", "no such document"));
+                }
+                let uid = s.docs[from].uid;
+                let group = s.move_tab_group(p.get("group"))?;
+                if from != to {
+                    let active_uid = s.docs.get(s.active).map(|d| d.uid);
+                    let doc = s.docs.remove(from);
+                    s.docs.insert(to, doc);
+                    s.active = active_uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)).unwrap_or(0);
+                }
+                // `null` is meant: it takes the tab out of its group. A tab that stays where it is
+                // keeps its group unless one is named.
+                if from != to || group.is_some() {
+                    s.moved_tab(uid, group);
+                }
+                Ok(json!({"index": s.docs.iter().position(|d| d.uid == uid).unwrap_or(to)}))
             }
-            if from != to {
-                let active_uid = s.docs.get(s.active).map(|d| d.uid);
-                let doc = s.docs.remove(from);
-                s.docs.insert(to, doc);
-                s.active = active_uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)).unwrap_or(0);
-            }
-            Ok(json!({"index": to}))
-        }),
+        ),
         spec!(
             "file.recover",
             "Recover file",
@@ -238,9 +260,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let ds = s.ds()?;
             let mut d = (*ds.doc).clone();
             d.name = format!("{} (Copy)", d.name);
-            s.docs.push(DocState::new(d, None));
+            let copied = DocState::new(d, None);
+            let uid = copied.uid;
+            s.docs.push(copied);
             s.active = s.docs.len() - 1;
-            Ok(json!({"index": s.active}))
+            Ok(json!({"index": s.active, "id": uid}))
         }),
         spec!("file.revert", "Revert to saved", "{}  leave the live session first, if any", false, |s, _| {
             revert(s)?;
@@ -334,12 +358,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "version.duplicate",
             "Duplicate version",
-            "{id | index}  open the version as a new document; returns its tab `index`",
+            "{id | index}  open the version as a new document without its comments; returns its tab `index`",
             false,
             |s, p| {
                 let ds = s.ds()?;
                 let v = ds.versions.get(version_index("version.duplicate", ds, p)?).ok_or_else(|| bad("version.duplicate", "no such version"))?;
                 let mut doc = (*read_version(v)?).clone();
+                // The copy carries the design, not the source file's review threads.
+                doc.comments.clear();
                 doc.name = format!("{} ({})", ds.doc.name, v.name);
                 doc.take_dirty();
                 s.docs.push(DocState::new(doc, None));
@@ -347,13 +373,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"index": s.active}))
             }
         ),
-        spec!("doc.switch", "Switch document", "{index}", false, |s, p| {
-            let i = req_index("doc.switch", p, "index")?;
+        spec!("doc.switch", "Switch document", "{index?, id? (document uid or file link from doc.list)}", false, |s, p| {
+            let i = if let Some(target) = get(p, "id") {
+                let uid = s.document_uid(target)?;
+                s.docs.iter().position(|d| d.uid == uid).ok_or_else(|| bad("doc.switch", "no such document"))?
+            } else {
+                req_index("doc.switch", p, "index")?
+            };
             if i >= s.docs.len() {
                 return Err(bad("doc.switch", "no such document"));
             }
             s.active = i;
-            ok()
+            Ok(json!({"ok": true, "index": i, "id": s.docs[i].uid}))
         }),
         spec!("doc.nextTab", "Next tab", "{}", false, |s, _| cycle_doc(s, 1)),
         spec!("doc.previousTab", "Previous tab", "{}", false, |s, _| cycle_doc(s, -1)),
@@ -388,8 +419,14 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// [`export_bytes_with`] and what the export changed or left out (Android Vector Drawable only;
-/// empty for the other formats).
+/// empty for the other formats). Fills hidden from exports are left out.
 pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
+    encode_file(&doc.for_export(), ids, setting, scale)
+}
+
+/// [`export_file`] with every fill drawn as the canvas draws it, fills hidden from exports
+/// included: for what shows the design rather than exporting it (an offline prototype's screens).
+fn encode_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f64) -> Result<(Vec<u8>, Vec<String>)> {
     let nothing = || EngineError::Disabled("file.export".into(), "nothing to export".into());
     if ids.is_empty() {
         return Err(nothing());
@@ -409,6 +446,7 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
         ExportFormat::Svg => {
             let opts = figcraft_svg::SvgOptions {
                 include_ids: setting.svg_id_attribute,
+                clipboard_name: None,
                 outline_text: setting.svg_outline_text,
                 simplify_stroke: setting.svg_simplify_stroke,
                 bounds: Some(area),
@@ -463,13 +501,7 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
             // JPG has no alpha: the render is flattened over white in the document's profile
             // before the conversion, so translucent pixels match what the document shows.
             if setting.format == ExportFormat::Jpg && !conversion.is_identity() {
-                for [r, g, b, a] in pix.data_mut().as_chunks_mut::<4>().0.iter_mut() {
-                    let under = 255 - *a;
-                    *r = r.saturating_add(under);
-                    *g = g.saturating_add(under);
-                    *b = b.saturating_add(under);
-                    *a = 255;
-                }
+                figcraft_render::flatten_over_white(&mut pix);
             }
             conversion.apply_pixels(pix.data_mut());
             let bytes = figcraft_render::encode_export_with(&pix, setting.format, profile, setting.quality());
@@ -536,7 +568,14 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn close(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = if get(p, "index").is_none() { s.active } else { req_index("file.close", p, "index")? };
+    let i = if let Some(target) = get(p, "id") {
+        let uid = s.document_uid(target)?;
+        s.docs.iter().position(|d| d.uid == uid).ok_or_else(|| bad("file.close", "no such document"))?
+    } else if get(p, "index").is_none() {
+        s.active
+    } else {
+        req_index("file.close", p, "index")?
+    };
     let Some(ds) = s.docs.get(i) else { return Err(bad("file.close", "no such document")) };
     // A branch tab's edits are in its main file already (which then has unsaved changes).
     if ds.branch_of.is_none() && ds.is_dirty() && !boolean(p, "force").unwrap_or(false) {
@@ -573,7 +612,8 @@ fn cycle_doc(s: &mut Session, dir: i64) -> Result<Value> {
         return Err(crate::EngineError::NoDocument);
     }
     s.active = (s.active as i64 + dir).rem_euclid(n) as usize;
-    Ok(json!({"index": s.active}))
+    let uid = s.docs.get(s.active).map(|d| d.uid);
+    Ok(json!({"index": s.active, "id": uid}))
 }
 
 #[cfg(test)]

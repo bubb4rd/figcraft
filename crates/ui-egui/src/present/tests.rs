@@ -1188,3 +1188,117 @@ fn a_detail_rendering_slower_than_the_display_is_waited_for_while_a_shader_plays
     assert!(next > first, "then the next one is asked for the time now");
     go_tx.send(()).unwrap();
 }
+
+#[test]
+fn smart_plan_keeps_static_layers_shared_between_frames() {
+    let (mut d, a, b) = doc_with_two_frames();
+    let mut static_b = Vec::new();
+    for i in 0..9 {
+        let name = format!("Card {i}");
+        let (x, y) = (f64::from(i % 3) * 60.0 + 10.0, f64::from(i / 3) * 60.0 + 10.0);
+        d.create(a, NodeKind::Rectangle, &name, x, y, 50.0, 50.0).unwrap();
+        static_b.push(d.create(b, NodeKind::Rectangle, &name, x, y, 50.0, 50.0).unwrap());
+    }
+    d.create(a, NodeKind::Rectangle, "Caret", 20.0, 20.0, 12.0, 12.0).unwrap();
+    let caret_b = d.create(b, NodeKind::Rectangle, "Caret", 20.0, 34.0, 12.0, 12.0).unwrap();
+    let only_a = d.create(a, NodeKind::Rectangle, "OldBadge", 10.0, 300.0, 20.0, 20.0).unwrap();
+    let _ = only_a;
+    let only_b = d.create(b, NodeKind::Rectangle, "NewBadge", 40.0, 300.0, 20.0, 20.0).unwrap();
+
+    let plan = transition::SmartPlan::new(&d, a, &d, b);
+    let f1 = plan.eval(0.25);
+    let f2 = plan.eval(0.75);
+    let changed = f2.changed_ids(&f1, 64).expect("only animated nodes differ");
+    assert!(changed.contains(&caret_b), "moving layer changed: {changed:?}");
+    assert!(changed.contains(&only_b), "fading-in layer changed: {changed:?}");
+    assert!(static_b.iter().all(|id| !changed.contains(id)), "static layers stay shared across frames: {changed:?}");
+}
+
+#[test]
+fn smart_animate_of_a_moving_layer_composites_gpu_sprites_without_rerendering() {
+    let mut s = figcraft_engine::Session::new();
+    let frame = |s: &mut figcraft_engine::Session, x: f64, name: &str| {
+        id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 200, "height": 400, "name": name})).unwrap())
+    };
+    let (a, b) = (frame(&mut s, 0.0, "A"), frame(&mut s, 300.0, "B"));
+    for (parent, cy) in [(a, 20.0), (b, 36.0)] {
+        let card = json!({"name": "Card", "fills": [{"type": "solid", "color": "#222222"}]});
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 100, "width": 180, "height": 200, "parent": parent, "props": card})).unwrap();
+        let caret = json!({"name": "Caret", "fills": [{"type": "solid", "color": "#00AAFF"}]});
+        s.execute("shape.rectangle", &json!({"x": 90, "y": cy, "width": 14, "height": 10, "parent": parent, "props": caret})).unwrap();
+    }
+    let mut ui = Ui::new(s);
+    ui.run("proto.present", json!({"start": a}));
+    ui.frames(2, Vec::new);
+    let p = ui.app.ui.present.as_mut().unwrap();
+    p.smart_stats = Default::default();
+    p.go(b, Transition::SmartAnimate, 1.0, Easing::Linear, ui.time + 1.0 / 60.0, true, false);
+    for _ in 0..5 {
+        ui.time += 0.1;
+        ui.frame(vec![]);
+    }
+    let stats = ui.app.ui.present.as_ref().unwrap().smart_stats;
+    assert_eq!(stats.sprite_builds, 1, "base and sprite textures build once: {stats:?}");
+    assert!(stats.sprite_frames >= 4, "frames composite on the GPU: {stats:?}");
+    assert_eq!(stats.retained_full, 0, "no full CPU redraws needed: {stats:?}");
+    assert_eq!(stats.adaptive_frames, 0, "never drops resolution: {stats:?}");
+}
+
+#[test]
+fn smart_animate_of_a_morphing_layer_patches_only_the_changed_area() {
+    let mut s = figcraft_engine::Session::new();
+    let frame = |s: &mut figcraft_engine::Session, x: f64, name: &str| {
+        id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 300, "height": 400, "name": name})).unwrap())
+    };
+    let (a, b) = (frame(&mut s, 0.0, "A"), frame(&mut s, 400.0, "B"));
+    for (parent, color, w) in [(a, "#FF0000", 24.0), (b, "#0000FF", 40.0)] {
+        let bg = json!({"name": "Bg", "fills": [{"type": "solid", "color": "#181818"}]});
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 400, "parent": parent, "props": bg})).unwrap();
+        let pill = json!({"name": "Pill", "fills": [{"type": "solid", "color": color}]});
+        s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": w, "height": 20, "parent": parent, "props": pill})).unwrap();
+    }
+    let mut ui = Ui::new(s);
+    ui.run("proto.present", json!({"start": a}));
+    ui.frames(2, Vec::new);
+    let p = ui.app.ui.present.as_mut().unwrap();
+    p.smart_stats = Default::default();
+    p.go(b, Transition::SmartAnimate, 1.0, Easing::Linear, ui.time + 1.0 / 60.0, true, false);
+    for _ in 0..5 {
+        ui.time += 0.1;
+        ui.frame(vec![]);
+    }
+    let stats = ui.app.ui.present.as_ref().unwrap().smart_stats;
+    assert_eq!(stats.sprite_frames, 0, "a visual morph does not use rigid sprites: {stats:?}");
+    assert_eq!(stats.retained_full, 1, "only the first frame renders the whole screen: {stats:?}");
+    assert!(stats.retained_partial >= 3, "later frames patch only the changed area: {stats:?}");
+    assert_eq!(stats.adaptive_frames, 0, "stays at full resolution: {stats:?}");
+}
+
+#[test]
+fn smart_animate_falls_back_from_gpu_sprites_when_overlap_blur_or_rotating_shadow_applies() {
+    // 1. Overlapping static layer painted above the moving layer.
+    let (mut d, a, b) = doc_with_two_frames();
+    for (parent, y) in [(a, 10.0), (b, 80.0)] {
+        d.create(parent, NodeKind::Rectangle, "Drawer", 10.0, y, 60.0, 40.0).unwrap();
+        d.create(parent, NodeKind::Rectangle, "TopBar", 0.0, 0.0, 200.0, 50.0).unwrap();
+    }
+    assert!(transition::SmartPlan::new(&d, a, &d, b).sprites.is_none(), "static layer above travel path disqualifies sprites");
+
+    // 2. Backdrop blur on the moving layer reads pixels behind it as it moves.
+    let (mut d, a, b) = doc_with_two_frames();
+    for (parent, y) in [(a, 10.0), (b, 80.0)] {
+        let id = d.create(parent, NodeKind::Rectangle, "GlassCard", 10.0, y, 60.0, 40.0).unwrap();
+        d.get_mut(id).unwrap().effects.push(figcraft_doc::Effect::background_blur());
+    }
+    assert!(transition::SmartPlan::new(&d, a, &d, b).sprites.is_none(), "backdrop blur disqualifies sprites");
+
+    // 3. Rotating layer with a drop shadow keeps world-space shadow direction via retained rendering.
+    let (mut d, a, b) = doc_with_two_frames();
+    for (parent, angle) in [(a, 0.0_f64), (b, std::f64::consts::FRAC_PI_2)] {
+        let id = d.create(parent, NodeKind::Rectangle, "Dial", 40.0, 40.0, 30.0, 30.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        n.transform = Affine::translate((40.0, 40.0)) * Affine::rotate(angle);
+        n.effects.push(figcraft_doc::Effect::drop_shadow());
+    }
+    assert!(transition::SmartPlan::new(&d, a, &d, b).sprites.is_none(), "rotating layer with shadow disqualifies sprites");
+}

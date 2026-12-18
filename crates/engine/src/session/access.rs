@@ -6,14 +6,28 @@ pub struct Forward {
     target: u64,
     shown: Option<u64>,
     selection_revision: u64,
+    /// [`Session::behind_front`] before the call, for a call inside another.
+    behind_front: bool,
 }
 
 impl Session {
     /// Explicit file or prototype selection keeps the selected tab in front after a targeted call.
-    pub(super) fn command_shows_document(command: &str) -> bool {
+    /// Background opens and creations (`background: true`) keep the current front tab untouched.
+    pub(super) fn command_shows_document(command: &str, params: &Value) -> bool {
+        if matches!(command, "file.new" | "file.newBoard" | "file.open") && params.get("background").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
         matches!(
             command,
-            "file.new" | "file.open" | "file.reopenClosed" | "doc.switch" | "doc.nextTab" | "doc.previousTab" | "proto.present" | "proto.preview"
+            "file.new"
+                | "file.newBoard"
+                | "file.open"
+                | "file.reopenClosed"
+                | "doc.switch"
+                | "doc.nextTab"
+                | "doc.previousTab"
+                | "proto.present"
+                | "proto.preview"
         )
     }
 
@@ -58,12 +72,15 @@ impl Session {
         if let Some(i) = self.docs.iter().position(|d| d.uid == uid) {
             self.active = i;
         }
-        Ok(Forward { target: uid, shown, selection_revision: self.document_selection_revision })
+        let behind_front = self.behind_front;
+        self.behind_front = behind_front || shown.is_some_and(|s| s != uid);
+        Ok(Forward { target: uid, shown, selection_revision: self.document_selection_revision, behind_front })
     }
 
     /// Bring back the tab that was in front before [`Session::bring_forward`], unless the request
     /// itself moved the front to another open file (`file.open`, `doc.switch`…), as it would have.
     pub fn put_back(&mut self, f: Forward) {
+        self.behind_front = f.behind_front;
         let selected = self.document_selection_revision != f.selection_revision;
         let moved = selected || (self.docs.iter().any(|d| d.uid == f.target) && self.ds().ok().map(|d| d.uid) != Some(f.target));
         if let Some(i) = f.shown.and_then(|u| self.docs.iter().position(|d| d.uid == u)).filter(|_| !moved) {

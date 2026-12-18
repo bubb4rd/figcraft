@@ -215,3 +215,81 @@ fn a_tool_call_naming_its_document_edits_that_file_and_not_the_one_in_front() {
     assert_eq!(e["isError"], true);
     assert_eq!(call(&mut s, "pointer", json!({"x": 0, "y": 0, "document": back}))["isError"], true, "pointer takes no `document`");
 }
+
+fn fake_multi_app() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Headless::new()));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let shared = std::sync::Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { break };
+                    let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                    let method = v["method"].as_str().unwrap_or("");
+                    let reply = match shared.lock().unwrap().call(method, v["params"].clone()) {
+                        Ok(r) => json!({"id": v["id"], "ok": true, "result": r}),
+                        Err(e) => json!({"id": v["id"], "ok": false, "error": e}),
+                    };
+                    if writeln!(out, "{reply}").is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn attached_open_file_defaults_to_background_and_sticky_binds_the_mcp_session() {
+    let dir = std::env::temp_dir().join(format!("figcraft-mcp-bg-sticky-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let other_path = dir.join("other.figcraft").to_string_lossy().into_owned();
+    let mut seed = figcraft_engine::Session::new();
+    seed.execute("file.rename", &json!({"name": "Other"})).unwrap();
+    seed.execute("file.save", &json!({"path": other_path})).unwrap();
+
+    let port = fake_multi_app();
+    let mut agent_a = Server::new(Box::new(Attached::port(port).unwrap()));
+    let mut agent_b = Server::new(Box::new(Attached::port(port).unwrap()));
+    let text = |r: &Value| -> Value { serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap() };
+
+    let user_doc = text(&call(&mut agent_a, "inspect_document", json!({"depth": 0})))["id"].clone();
+
+    // Agent B opens a file: defaults to background when attached, inspects the opened file (not the front tab),
+    // and keeps the user's front tab active.
+    let opened_res = call(&mut agent_b, "open_file", json!({"path": other_path}));
+    assert_eq!(opened_res["isError"], false, "{opened_res}");
+    let opened = text(&opened_res);
+    let other_id = opened["opened"]["id"].clone();
+    assert_eq!(opened["document"]["id"], other_id, "open_file must inspect the opened file, not the front tab");
+    assert_eq!(opened["document"]["name"], json!("other"));
+
+    let list = text(&call(&mut agent_a, "run_command", json!({"command": "doc.list"})));
+    assert_eq!(list[0]["id"], user_doc);
+    assert_eq!(list[0]["active"], json!(true), "user's front tab must stay active");
+    assert_eq!(list[1]["id"], other_id);
+    assert_eq!(list[1]["active"], json!(false));
+
+    // Agent B's subsequent call omits `document`, yet sticky binding routes it to `Other`, never the front tab.
+    let created = call(&mut agent_b, "create_node", json!({"type": "rectangle", "name": "FromB"}));
+    assert_eq!(created["isError"], false, "{created}");
+    let front_after = text(&call(&mut agent_a, "inspect_document", json!({"depth": 1})));
+    assert_eq!(front_after["pages"][0]["children"].as_array().map_or(0, Vec::len), 0, "front tab stayed untouched");
+    let other_after = text(&call(&mut agent_b, "inspect_document", json!({"depth": 1})));
+    assert_eq!(other_after["pages"][0]["children"].as_array().map_or(0, Vec::len), 1, "edit landed in Other");
+
+    // Closing Other externally causes Agent B's next document call to fail closed rather than hitting the front tab.
+    let closed = call(&mut agent_a, "run_command", json!({"command": "file.close", "params": {"id": other_id, "force": true}}));
+    assert_eq!(closed["isError"], false, "{closed}");
+    let err = call(&mut agent_b, "create_node", json!({"type": "rectangle"}));
+    assert_eq!(err["isError"], true, "must fail closed once bound tab is closed");
+    // Agent B can still run session-global commands like doc.list to recover.
+    let list_after = call(&mut agent_b, "run_command", json!({"command": "doc.list"}));
+    assert_eq!(list_after["isError"], false, "{list_after}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

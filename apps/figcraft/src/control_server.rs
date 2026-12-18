@@ -32,8 +32,8 @@ const MAX_LINE: usize = 32 * 1024 * 1024;
 /// Bytes of request lines all connections hold at once (#1111): a line is counted as it is read
 /// and until its reply is written, so eight clients can't make the app hold eight full lines.
 const MAX_IN_FLIGHT: usize = 64 * 1024 * 1024;
-const MAX_CONNECTIONS: usize = 8;
-const MAX_QUEUED_REQUESTS: usize = 8;
+const MAX_CONNECTIONS: usize = 32;
+const MAX_QUEUED_REQUESTS: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest a request's `timeoutMs` can make it wait: a client can raise the wait, never lift it.
 const MAX_TIMEOUT: Duration = Duration::from_secs(600);

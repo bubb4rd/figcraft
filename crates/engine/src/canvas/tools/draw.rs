@@ -135,6 +135,21 @@ impl Session {
         Ok(())
     }
 
+    /// Commit what was drawn, unless it went into an instance's slot (or is a frame drawn around
+    /// some of its layers) whose settings refuse it, like a drop: then it is undone and the reason
+    /// returned.
+    fn commit_drawn(&mut self) -> Result<Option<String>> {
+        let drawn = self.selection();
+        let enclosed: Vec<NodeId> = drawn.iter().filter_map(|d| self.doc().ok()?.node(*d)).flat_map(|n| n.children.clone()).collect();
+        let refusal = self.slot_refused(&[drawn, enclosed].concat());
+        if refusal.is_some() {
+            self.cancel_interaction()?;
+        } else {
+            self.commit_interaction()?;
+        }
+        Ok(refusal)
+    }
+
     /// A mind map node's drag shows the node where it is let go, which may be past the last move:
     /// whether it leaves its map is read from there.
     fn mind_drag_to_release(&mut self, ev: &PointerEvent) -> Result<()> {
@@ -144,6 +159,20 @@ impl Session {
             self.drag(ev)?;
         }
         Ok(())
+    }
+
+    /// Whether a drop of `moving` is undone, and why (`Some(None)`: undone without a word).
+    fn drop_refusal(&self, moving: &[NodeId]) -> Result<Option<Option<String>>> {
+        // A drop into a repeated group that would leave a repeat past the copies drawn together
+        // loses copies without a word, as `node.reparent` would.
+        let ds = self.ds()?;
+        if let Some(why) = ds.interaction.as_ref().and_then(|it| crate::session::repeat_refusal(&ds.doc, &it.doc)) {
+            return Ok(Some(Some(why)));
+        }
+        // Reordering or dragging layers out of an instance (outside its slots), or moving layers
+        // inside one, are edits only its main can make, and a slot takes only what its settings
+        // allow.
+        Ok(self.refused(moving, true).then(|| self.slot_refused(moving)))
     }
 
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
@@ -169,6 +198,8 @@ impl Session {
         self.tool.overlay.drop_cell = None;
         self.tool.overlay.stamp_target = None;
         let drop_target = self.tool.overlay.drop_target.take();
+        // Why a drop was undone, when the user should hear it (a slot's settings refused it).
+        let mut refusal = None;
         match g {
             Gesture::Move { ids, moved, duplicate, start, deselect, keep, keep_parent, .. } => {
                 if moved {
@@ -202,17 +233,15 @@ impl Session {
                         }
                         crate::normalize(ds.doc_mut(), &before);
                     }
-                    // Reordering or dragging layers out of an instance (outside its slots), or
-                    // moving layers inside one, are edits only its main can make: the gesture is
-                    // undone.
-                    if self.refused(&moving, true) {
+                    if let Some(why) = self.drop_refusal(&moving)? {
+                        refusal = why;
                         self.cancel_interaction()?;
                     } else {
                         self.select_dropped_stacks();
                         self.commit_interaction()?;
                         // Duplicate repeats a free Alt-drag's step (an auto layout places its own).
                         if duplicate && !in_al && moving.len() == sources.len() {
-                            self.ds_mut()?.last_duplicate = Some(crate::cmd::edit::Duplicated { sources, copies: moving });
+                            self.ds_mut()?.last_duplicate = Some(crate::cmd::edit::Duplicated { sources, copies: moving, row: Vec::new() });
                         }
                     }
                 } else {
@@ -269,7 +298,7 @@ impl Session {
                     take_enclosed(ds.doc_mut(), drawn)?;
                     crate::normalize(ds.doc_mut(), &before);
                 }
-                self.commit_interaction()?;
+                refusal = self.commit_drawn()?;
                 // A placement by the pointer takes the placement crosshair with it, as Enter does.
                 self.tool.place_at = None;
                 if !self.prefs.keep_tool {
@@ -298,7 +327,7 @@ impl Session {
         if let Ok(ds) = self.ds_mut() {
             ds.revision += 1;
         }
-        Ok(())
+        refusal.map_or(Ok(()), |m| Err(crate::EngineError::Disabled(self.tool.tool.label().into(), m)))
     }
 
     /// A Pencil, Marker or Highlighter stroke let go: made as drawn, or as the clean shape a

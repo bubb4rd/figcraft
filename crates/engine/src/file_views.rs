@@ -51,13 +51,13 @@ impl Session {
         }
     }
 
-    /// Show the active tab's file where it was left, if it was: its page, if the file still has
+    /// Show tab `index`'s file where it was left, if it was: its page, if the file still has
     /// it as a page that isn't a divider, at its view, and each other page at its view when it is
     /// shown. A view that isn't a finite centre with a zoom the canvas takes is left out.
-    pub(crate) fn restore_view(&mut self) {
-        let Ok(ds) = self.ds() else { return };
+    pub(crate) fn restore_view_at(&mut self, index: usize) {
+        let Some(ds) = self.docs.get(index) else { return };
         let Some(kept) = ds.path.as_deref().and_then(|p| self.prefs.file_views.iter().find(|v| v.path == p)).cloned() else { return };
-        let Ok(ds) = self.ds_mut() else { return };
+        let Some(ds) = self.docs.get_mut(index) else { return };
         let doc = ds.doc.clone();
         let views = kept
             .pages

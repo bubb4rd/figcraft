@@ -55,15 +55,15 @@ impl Headless {
     }
 
     fn execute(&mut self, cmd: &str, params: &Value) -> Result<Value, String> {
-        self.execute_as(None, cmd, params)
+        self.execute_as(None, None, cmd, params)
     }
 
     /// A command for `agent` (an AI agent's name, `engine.execute {agent}`) or for the user.
-    fn execute_as(&mut self, agent: Option<&str>, cmd: &str, params: &Value) -> Result<Value, String> {
+    fn execute_as(&mut self, agent: Option<&str>, session_id: Option<&str>, cmd: &str, params: &Value) -> Result<Value, String> {
         // What happened in a live session since the last call (latest presence only).
         // No frames to spread a burst over: take all of it before the command.
         while self.session.live_poll() && self.session.live_backlog() {}
-        let r = self.session.execute_as(agent, cmd, params).map_err(|e| e.to_string());
+        let r = self.session.execute_as_session(agent, session_id, cmd, params).map_err(|e| e.to_string());
         self.session.live_sync();
         // No UI: dialogs and panels requested by commands are dropped.
         self.session.ui_requests.clear();
@@ -133,14 +133,18 @@ impl Headless {
     }
 
     fn key(&mut self, p: &Value) -> Result<Value, String> {
-        use figcraft_engine::keymap::{Context, Mods, Platform, lookup, normalize};
+        use figcraft_engine::keymap::{Context, Mods, Platform, normalize};
         let key = p.get("key").and_then(Value::as_str).ok_or("`key` required")?;
         let m = Mods { shift: b(p, "shift"), alt: b(p, "alt"), cmd: b(p, "cmd"), ctrl: b(p, "ctrl") };
         let platform = Platform::current();
+        // A board's keys on a board, a design file's elsewhere (Q: the sticky, or Select matching
+        // layers in all variants).
+        let board = self.session.doc().is_ok_and(figcraft_engine::board::is_board);
+        let lookup = |context, key: &str, m| figcraft_engine::keymap::lookup_in(platform, context, board, key, m);
         // Text editing keys go to the editor, after the shortcuts live while editing; other
         // Cmd+letter shortcuts (undo…) still reach the canvas.
         if self.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-            if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|_| m.cmd || m.alt || m.ctrl) {
+            if let Some(bd) = lookup(Context::Text, key, m).filter(|_| m.cmd || m.alt || m.ctrl) {
                 self.execute(bd.id, &json!({}))?;
                 return Ok(json!({"command": bd.id}));
             }
@@ -155,7 +159,7 @@ impl Headless {
         if self.session.tool_key(key, m.shift, m.alt, m.cmd).map_err(|e| e.to_string())? {
             return Ok(json!({"ok": true}));
         }
-        if let Some(bd) = lookup(platform, Context::Canvas, key, m) {
+        if let Some(bd) = lookup(Context::Canvas, key, m) {
             match bd.id {
                 "select.none" => self.session.escape().map_err(|e| e.to_string())?,
                 // Enter with a shape or frame tool chosen places one in the middle of the view.
@@ -247,7 +251,7 @@ impl Headless {
                     None | Some(Value::Null) => json!({}),
                     Some(v) => v.clone(),
                 };
-                self.execute_as(p.get("agent").and_then(Value::as_str), &cmd, &params)
+                self.execute_as(p.get("agent").and_then(Value::as_str), p.get("agentSession").and_then(Value::as_str), &cmd, &params)
             }
             "engine.commands" => Ok(Value::Array(
                 figcraft_engine::all_commands().iter().map(|c| json!({"id": c.id, "label": c.label, "params": c.params, "menu": c.menu(), "shortcut": c.shortcut(), "undoable": c.history})).collect(),
@@ -255,7 +259,8 @@ impl Headless {
             "document.inspect" => {
                 let depth = p.get("depth").and_then(Value::as_u64).unwrap_or(8).min(64) as usize;
                 let options = figcraft_engine::inspect::InspectOptions::parse(&p)?;
-                Ok(figcraft_engine::inspect::document_with_options(&self.session, depth, b(&p, "allPages"), &options))
+                let sid = p.get("agentSession").and_then(Value::as_str);
+                Ok(self.session.with_agent_context(sid, |s| figcraft_engine::inspect::document_with_options(s, depth, b(&p, "allPages"), &options)))
             }
             "node.get" => {
                 let id = p.get("id").and_then(figcraft_engine::params::id_of).ok_or("`id` required (a node id)")?;
@@ -268,17 +273,37 @@ impl Headless {
                 Ok(figcraft_engine::inspect::node_json_with_options(doc, id, depth, &options))
             }
             "ui.inspect" => Ok(self.inspect_ui()),
-            "ui.pointer" => self.pointer(&p),
-            "ui.key" => self.key(&p),
-            "ui.type" => {
-                let text = p.get("text").and_then(Value::as_str).ok_or("`text` required")?;
-                if !self.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-                    return Err("not editing text: double-click a text layer, press Enter on it, or run text.edit.begin {id}".into());
-                }
-                textedit::insert(&mut self.session, text).map_err(|e| e.to_string())?;
-                Ok(json!({"ok": true}))
+            "ui.pointer" => {
+                let saved = self.session.enter_agent_context(p.get("agentSession").and_then(Value::as_str));
+                let r = self.pointer(&p);
+                self.session.leave_agent_context(saved);
+                r
             }
-            "ui.render" => self.render_to(&p),
+            "ui.key" => {
+                let saved = self.session.enter_agent_context(p.get("agentSession").and_then(Value::as_str));
+                let r = self.key(&p);
+                self.session.leave_agent_context(saved);
+                r
+            }
+            "ui.type" => {
+                let saved = self.session.enter_agent_context(p.get("agentSession").and_then(Value::as_str));
+                let r = (|| {
+                    let text = p.get("text").and_then(Value::as_str).ok_or("`text` required")?;
+                    if !self.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
+                        return Err("not editing text: double-click a text layer, press Enter on it, or run text.edit.begin {id}".into());
+                    }
+                    textedit::insert(&mut self.session, text).map_err(|e| e.to_string())?;
+                    Ok(json!({"ok": true}))
+                })();
+                self.session.leave_agent_context(saved);
+                r
+            }
+            "ui.render" => {
+                let saved = self.session.enter_agent_context(p.get("agentSession").and_then(Value::as_str));
+                let r = self.render_to(&p);
+                self.session.leave_agent_context(saved);
+                r
+            }
             "ui.screenshot" => {
                 let bytes = self.screenshot_png()?;
                 let (w, h) = crate::png_size(&bytes).unwrap_or((0, 0));
@@ -338,7 +363,7 @@ impl Backend for Headless {
                     return Err(format!("no such node {i}"));
                 }
             }
-            return figcraft_engine::cmd::file::export_bytes(doc, &ids, ExportFormat::Png, scale).map_err(|e| e.to_string());
+            return figcraft_engine::cmd::file::design_bytes(doc, &ids, ExportFormat::Png, scale).map_err(|e| e.to_string());
         }
         let bounds = doc.page_content_bounds(page).ok_or("the current page is empty: nothing to render")?;
         let side = bounds.width().max(bounds.height()).max(1.0);

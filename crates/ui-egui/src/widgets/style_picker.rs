@@ -218,6 +218,15 @@ pub fn open(app: &mut FigApp, ui: &Ui, ids: &[NodeId], slot: StyleSlot) {
         Some(Picker { slot, ids: ids.to_vec(), y, query: String::new(), edit: None, source: Source::All, colors: None, reveal: true, paint: 0 });
 }
 
+/// [`open`] from the row of paint `paint` of a Fill or Stroke `slot`: a colour variable picked
+/// binds to that paint (a style still goes on the whole slot).
+pub fn open_for_row(app: &mut FigApp, ui: &Ui, ids: &[NodeId], slot: StyleSlot, paint: usize) {
+    open(app, ui, ids, slot);
+    if let Some(p) = &mut app.ui.style_picker {
+        p.paint = paint;
+    }
+}
+
 /// Open the picker for a Selection colors row, level with the pointer: the style or colour
 /// variable picked applies to the row's paints `targets`, and Detach and `+` act on them.
 pub fn open_for_colors(app: &mut FigApp, ui: &Ui, targets: &[PaintTarget]) {
@@ -711,11 +720,17 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                     None => preview(ui, r, s, StyleSlot::Fill),
                 }
                 if applied == Some(key) {
-                    ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(5), Stroke::new(2.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(
+                        r.expand(2.0),
+                        CornerRadius::same(5),
+                        // The grid sits on the picker's menu surface, not the panel.
+                        Stroke::new(2.0, crate::theme::accent_over(&t, t.menu)),
+                        egui::StrokeKind::Inside,
+                    );
                     // A check badge in the corner, as the list checks the applied style: readable
                     // over any swatch, and not only a colour.
                     let badge = pos2(r.max.x - 5.0, r.max.y - 5.0);
-                    ui.painter().circle_filled(badge, 6.0, t.accent);
+                    ui.painter().circle(badge, 6.0, t.accent, Stroke::new(1.0, t.accent_edge));
                     icons::paint(ui.painter(), Rect::from_center_size(badge, vec2(8.0, 8.0)), Icon::Check, t.accent_on);
                     crate::variable_ui::reveal_if_asked(ui, r);
                 } else if resp.hovered() && !text {
@@ -1239,7 +1254,7 @@ fn text_property_fields(ui: &mut Ui, doc: &Document, style: &Style, def: &TextSt
 
 /// The font menu: Apply variable, then the installed fonts. Picking a font keeps its style when the
 /// family has one, else falls back to Regular or the first style.
-fn font_family_menu(ui: &Ui, id: &str, def: &TextStyle, family_resp: &Response, out: &mut Frame) {
+fn font_family_menu(ui: &Ui, doc: &Document, id: &str, def: &TextStyle, family_resp: &Response, out: &mut Frame) {
     let apply_variable = |ui: &mut Ui| {
         let picked = crate::right::menu_item(ui, tr("Apply variable"), "");
         if picked {
@@ -1250,7 +1265,8 @@ fn font_family_menu(ui: &Ui, id: &str, def: &TextStyle, family_resp: &Response, 
         }
         picked
     };
-    if let Some(f) = crate::typography::font_picker(ui, family_resp, Some(&def.font_family), 260.0, apply_variable).and_then(|p| p.picked) {
+    if let Some(f) = crate::typography::font_picker(ui, family_resp, Some(&def.font_family), 260.0, Some(doc), apply_variable).and_then(|p| p.picked)
+    {
         set_text(def, id, out, |d| {
             d.font_family = f.clone();
             let styles = figcraft_text::family_styles(&f);
@@ -1292,7 +1308,7 @@ fn text_properties(ui: &mut Ui, doc: &Document, style: &Style, def: &TextStyle, 
     // The dropdowns' menus open outside the dark scope (they're regular popups).
     let (family_resp, style_resp) = crate::theme::on_dark(ui, |ui| text_property_fields(ui, doc, style, def, out));
     if let Some(family_resp) = family_resp {
-        font_family_menu(ui, id, def, &family_resp, out);
+        font_family_menu(ui, doc, id, def, &family_resp, out);
     }
     if let Some(sr) = style_resp {
         font_style_menu(id, def, &sr, out);
